@@ -4,6 +4,7 @@
 # Temas incluidos: garbo-black, garbo-dark, garbo-light, tokyo-night, catppuccin-mocha, gruvbox-dark, nord
 # Y además: grafito, abisal, fosforo, bosque, niebla, ciruela, papel, neon, duna, glaciar, tinta y
 # cobalto, cada uno con su propia forma (pestañas, prompt, bloques…).
+# Alto contraste: farol (oscuro) y marfil (claro). Para más contraste, usa opacity = 1.0.
 theme = "garbo-black"
 
 [font]

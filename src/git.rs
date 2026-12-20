@@ -171,6 +171,35 @@ struct TabRepo {
     /// Prompt para el que se miró (se vuelve a mirar con cada prompt nuevo).
     prompt: Option<u32>,
     root: Option<PathBuf>,
+    fallback_at: Option<Instant>,
+}
+
+// Sin marcas de prompt, la carpeta del proceso y sus antecesores se consultan bajo demanda.
+// La caducidad también vale para un «no hay repo»; no añade ningún temporizador.
+const ROOT_TTL: Duration = Duration::from_millis(750);
+
+impl TabRepo {
+    /// Un prompt nuevo prevalece de inmediato sobre la caché, también si estaba vacía.
+    fn track_prompt(&mut self, prompt: u32, discover: impl FnOnce() -> Option<PathBuf>) -> bool {
+        if self.prompt == Some(prompt) {
+            return false;
+        }
+        self.prompt = Some(prompt);
+        self.root = discover();
+        true
+    }
+
+    fn panel_root(
+        &mut self,
+        now: Instant,
+        discover: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if self.prompt.is_none() && self.fallback_at.is_none_or(|t| now >= t) {
+            self.root = discover();
+            self.fallback_at = Some(now + ROOT_TTL);
+        }
+        self.root.clone()
+    }
 }
 
 /// Lado de la interfaz: pide lecturas al hilo y guarda lo leído.
@@ -259,23 +288,20 @@ impl Git {
     pub fn track(&mut self, tab: u64, prompt: Option<u32>, cwd: impl FnOnce() -> Option<PathBuf>) {
         let Some(prompt) = prompt else { return };
         let t = self.tabs.entry(tab).or_default();
-        if t.prompt == Some(prompt) {
+        if !t.track_prompt(prompt, || cwd().and_then(|d| repo_root(&d))) {
             return;
         }
-        t.prompt = Some(prompt);
-        t.root = cwd().and_then(|d| repo_root(&d));
         if let Some(root) = t.root.clone() {
             self.refresh(&root);
         }
     }
 
-    /// Repositorio del terminal `tab`; si aún no se sabe, se averigua con `cwd`.
+    /// Con integración manda el prompt; sin ella se redescubre incluso si antes había repo.
     pub fn root_of(&mut self, tab: u64, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-        let t = self.tabs.entry(tab).or_default();
-        if t.prompt.is_none() && t.root.is_none() {
-            t.root = cwd().and_then(|d| repo_root(&d));
-        }
-        t.root.clone()
+        self.tabs
+            .entry(tab)
+            .or_default()
+            .panel_root(Instant::now(), || cwd().and_then(|d| repo_root(&d)))
     }
 
     /// Resumen de los cambios del repositorio del terminal `tab`, si tiene alguno.
@@ -904,6 +930,66 @@ fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raiz_sin_marcas_limita_consultas_incluso_sin_repositorio() {
+        let start = Instant::now();
+        let mut tab = TabRepo::default();
+        let mut reads = 0;
+        for i in 0..1000 {
+            let at = start + Duration::from_micros(500 * i);
+            assert!(tab
+                .panel_root(at, || {
+                    reads += 1;
+                    None
+                })
+                .is_none());
+        }
+        assert_eq!(reads, 1);
+        assert!(tab
+            .panel_root(start + ROOT_TTL, || {
+                reads += 1;
+                None
+            })
+            .is_none());
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn raiz_sin_marcas_sigue_cambios_y_el_prompt_tiene_prioridad() {
+        let temp = crate::temp_dir::TempDir::new_in(&std::env::temp_dir()).unwrap();
+        let a = temp.path().join("uno");
+        let b = temp.path().join("dos");
+        for repo in [&a, &b] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir(repo.join("src")).unwrap();
+        }
+        let start = Instant::now();
+        let mut tab = TabRepo::default();
+        let root = |dir: &Path| repo_root(&dir.join("src"));
+        assert_eq!(
+            tab.panel_root(start, || root(&a)).as_deref(),
+            Some(a.as_path())
+        );
+        assert_eq!(
+            tab.panel_root(start + ROOT_TTL, || root(&b)).as_deref(),
+            Some(b.as_path())
+        );
+        let later = start + ROOT_TTL * 2;
+        assert!(tab.panel_root(later, || None).is_none());
+        assert!(tab.track_prompt(1, || root(&a)));
+        assert_eq!(
+            tab.panel_root(later, || unreachable!()).as_deref(),
+            Some(a.as_path())
+        );
+        assert!(!tab.track_prompt(1, || unreachable!()));
+        assert!(tab.track_prompt(2, || root(&b)));
+        assert_eq!(
+            tab.panel_root(later + ROOT_TTL, || unreachable!())
+                .as_deref(),
+            Some(b.as_path())
+        );
+    }
 
     #[test]
     fn estado_de_git_status() {

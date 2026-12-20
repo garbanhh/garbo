@@ -360,6 +360,41 @@ impl Rename {
         self.text.replace_range(a..b, "");
     }
 
+    /// Una ruta o un nombre con guiones cuenta como una sola palabra.
+    pub fn step_word(&mut self, left: bool) {
+        if self.all {
+            self.step(if left { -1 } else { 1 });
+            return;
+        }
+        fn distance(chars: impl Iterator<Item = char>) -> usize {
+            let mut chars = chars.peekable();
+            let mut n = 0;
+            while chars.next_if(|c| c.is_whitespace()).is_some() {
+                n += 1;
+            }
+            n + chars.take_while(|c| !c.is_whitespace()).count()
+        }
+        if left {
+            self.cursor -= distance(self.before_cursor().chars().rev());
+        } else {
+            self.cursor += distance(self.text[self.byte(self.cursor)..].chars());
+        }
+    }
+
+    pub fn delete_word(&mut self, left: bool) {
+        if self.take_selection() {
+            return;
+        }
+        let old = self.cursor;
+        self.step_word(left);
+        let (a, b) = (
+            self.byte(old.min(self.cursor)),
+            self.byte(old.max(self.cursor)),
+        );
+        self.text.replace_range(a..b, "");
+        self.cursor = old.min(self.cursor);
+    }
+
     /// Mueve el cursor `d` caracteres (y quita la selección).
     pub fn step(&mut self, d: i32) {
         let n = self.text.chars().count() as i32;
@@ -627,6 +662,33 @@ mod tests {
         r.insert(&"x".repeat(200));
         assert_eq!(r.text.chars().count(), MAX_NAME);
         assert_eq!(Rename::new(1, "  hola  ").result().as_deref(), Some("hola"));
+    }
+
+    #[test]
+    fn nombre_por_palabras() {
+        let mut r = Rename::new(0, "Área  git-dev  🦀");
+        r.step_word(true);
+        assert_eq!(r.cursor, 0);
+        r.step_word(true);
+        assert_eq!(r.cursor, 0);
+        r.step_word(false);
+        assert_eq!(r.before_cursor(), "Área");
+        r.step_word(false);
+        assert_eq!(r.before_cursor(), "Área  git-dev");
+        r.delete_word(true);
+        assert_eq!(r.text, "Área    🦀");
+        assert_eq!(r.before_cursor(), "Área  ");
+        r.delete_word(false);
+        assert_eq!(r.text, "Área  ");
+        r.delete_word(false);
+        assert_eq!(r.cursor, 6);
+        r.delete_word(true);
+        assert_eq!(r.result(), None);
+        r.insert("🦀 compilación");
+        r.select_all();
+        r.delete_word(false);
+        assert!(r.text.is_empty());
+        assert_eq!(r.cursor, 0);
     }
 
     #[test]

@@ -352,13 +352,13 @@ mod tests {
             typed().as_deref() == Some("echo ~/Documentos/Proyectos")
         });
         key(&Key::Named(NamedKey::Backspace), b"\x08");
-        // zsh, con su WORDCHARS de serie, cuenta la ruta entera como una palabra.
-        let left = if shell == Shell::Zsh {
-            "echo "
-        } else {
-            "echo ~/Documentos/"
-        };
-        wait("Ctrl+Retroceso", &|| typed().as_deref() == Some(left));
+        // zsh cuenta la ruta entera como una palabra. fish conserva su acción nativa:
+        // según la versión borra el último componente o el argumento entero (4.9).
+        wait("Ctrl+Retroceso", &|| match typed().as_deref() {
+            Some("echo ") => matches!(shell, Shell::Zsh | Shell::Fish),
+            Some("echo ~/Documentos/") => matches!(shell, Shell::Bash | Shell::Fish),
+            _ => false,
+        });
         key(&Key::Character("z".into()), b"\x1a");
         wait("Ctrl+Z", &|| {
             typed().as_deref() == Some("echo ~/Documentos/Proyectos")
@@ -497,6 +497,9 @@ while True:
             .unwrap();
         let env = [
             ("HOME", path_str(&home)),
+            // fish debe leer el config.fish del servidor simulado, no el del equipo.
+            ("XDG_CONFIG_HOME", path_str(&home.join(".config"))),
+            ("XDG_DATA_HOME", path_str(&home.join(".local/share"))),
             ("PATH", format!("{}:/usr/bin:/bin", path_str(&bin))),
             ("SHELL", path_str(&shell_path)),
             ("TMPDIR", path_str(&tmp)),
@@ -609,7 +612,10 @@ while True:
         assert_eq!(running.as_deref(), Some("claude"));
         let mut session = crate::sessions::Session::default();
         let now = Instant::now();
-        session.refresh(Some(&probe), now, true, now, None, running.as_deref());
+        session.refresh(Some(&probe), now, true, now, |command| {
+            assert!(command, "por ssh se debe consultar el comando del servidor");
+            (None, running)
+        });
         assert!(session.remote);
         assert_eq!(session.agent.map(|a| a.name), Some("Claude Code"));
 
@@ -1220,7 +1226,10 @@ fn main() {
         assert_eq!(running.as_deref(), Some("claude"));
         let mut session = crate::sessions::Session::default();
         let now = Instant::now();
-        session.refresh(Some(&probe), now, true, now, None, running.as_deref());
+        session.refresh(Some(&probe), now, true, now, |command| {
+            assert!(command, "por ssh se debe consultar el comando del servidor");
+            (None, running)
+        });
         assert!(session.remote);
         assert_eq!(session.agent.map(|a| a.name), Some("Claude Code"));
 

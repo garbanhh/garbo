@@ -9,10 +9,13 @@ pub enum Action {
     CloseTab,
     NextTab,
     PrevTab,
+    LastTab,
     MoveTabLeft,
     MoveTabRight,
     GotoTab(usize),
     Copy,
+    SelectAll,
+    SelectVisible,
     Paste,
     FontBigger,
     FontSmaller,
@@ -27,9 +30,12 @@ pub enum Action {
     NextTheme,
     PrevBlock,
     NextBlock,
+    PrevFailedBlock,
+    NextFailedBlock,
     CopyBlockOutput,
     CopyBlockCommand,
     CopyBlock,
+    CopyBlockMarkdown,
     Settings,
     /// Editor de aspecto.
     Appearance,
@@ -43,6 +49,8 @@ pub enum Action {
     Search,
     SplitRight,
     SplitDown,
+    TogglePaneZoom,
+    DetachPane,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -73,6 +81,7 @@ impl Action {
                 "Pestaña anterior",
                 "ctrl+shift+tab, ctrl+pageup",
             ),
+            (LastTab, "last_tab", "Volver a la última pestaña usada", ""),
             (
                 MoveTabLeft,
                 "move_tab_left",
@@ -86,6 +95,18 @@ impl Action {
                 "ctrl+shift+pagedown",
             ),
             (Copy, "copy", "Copiar selección", "ctrl+shift+c"),
+            (
+                SelectAll,
+                "select_all",
+                "Seleccionar todo el historial del panel",
+                "",
+            ),
+            (
+                SelectVisible,
+                "select_visible",
+                "Seleccionar la pantalla visible",
+                "",
+            ),
             // En Windows también Ctrl+V, como en Windows Terminal (y así se pegan capturas en
             // cualquier programa). Ctrl+C copia si hay texto seleccionado (`App::on_key`).
             (
@@ -162,6 +183,18 @@ impl Action {
                 "ctrl+shift+down",
             ),
             (
+                PrevFailedBlock,
+                "prev_failed_block",
+                "Bloque con error anterior",
+                "",
+            ),
+            (
+                NextFailedBlock,
+                "next_failed_block",
+                "Bloque con error siguiente",
+                "",
+            ),
+            (
                 CopyBlockOutput,
                 "copy_block_output",
                 "Copiar salida del bloque",
@@ -174,6 +207,12 @@ impl Action {
                 "",
             ),
             (CopyBlock, "copy_block", "Copiar bloque entero", ""),
+            (
+                CopyBlockMarkdown,
+                "copy_block_markdown",
+                "Copiar bloque como Markdown",
+                "",
+            ),
             (Settings, "settings", "Ajustes", "ctrl+comma"),
             (Appearance, "appearance", "Editar el aspecto", ""),
             (
@@ -218,6 +257,18 @@ impl Action {
                 "split_down",
                 "Dividir: panel debajo",
                 "ctrl+shift+alt+d",
+            ),
+            (
+                TogglePaneZoom,
+                "toggle_pane_zoom",
+                "Ampliar o restaurar panel (zoom)",
+                "ctrl+shift+enter",
+            ),
+            (
+                DetachPane,
+                "detach_pane",
+                "Mover panel a una pestaña nueva",
+                "",
             ),
             (
                 FocusLeft,
@@ -268,6 +319,10 @@ pub struct Keybindings {
 }
 
 fn parse_combo(s: &str) -> Option<Combo> {
+    // Una acción sin atajo ("") no es la tecla "+", que sale de partir "ctrl++".
+    if s.trim().is_empty() {
+        return None;
+    }
     let mut mods = ModifiersState::empty();
     let mut key = None;
     for part in s.split('+').map(|p| p.trim().to_lowercase()) {
@@ -395,26 +450,46 @@ pub fn key_name(key: &Key) -> Option<String> {
 impl Keybindings {
     pub fn new(user: &HashMap<String, String>) -> Self {
         let mut map = HashMap::new();
-        let mut labels = HashMap::new();
-        for (action, name, _, default) in Action::all() {
-            let spec = user.get(name).map(String::as_str).unwrap_or(default);
-            if spec.trim().eq_ignore_ascii_case("none") {
-                continue;
+        let actions = Action::all();
+        // Primero los de fábrica de lo que no se ha cambiado y después los del usuario: un atajo
+        // nuevo de Garbo no le quita la combinación a uno que ya estuviera en la configuración.
+        for own in [false, true] {
+            for (action, name, _, default) in &actions {
+                if user.contains_key(*name) != own {
+                    continue;
+                }
+                let spec = user.get(*name).map_or(*default, String::as_str);
+                if spec.trim().eq_ignore_ascii_case("none") {
+                    continue;
+                }
+                for combo in spec.split(',').filter_map(parse_combo) {
+                    map.insert(combo, *action);
+                }
             }
-            labels.insert(
-                name.to_string(),
-                spec.split(',').next().unwrap_or("").trim().to_string(),
-            );
-            for combo in spec.split(',').filter_map(parse_combo) {
-                map.insert(combo, action);
-            }
+        }
+        let mut kb = Self {
+            map,
+            labels: HashMap::new(),
+        };
+        for (action, name, _, default) in actions {
+            let spec = user.get(name).map_or(default, String::as_str);
+            let first = kb.active(action, spec).next().unwrap_or("").to_string();
+            kb.labels.insert(name.to_string(), first);
         }
         for name in user.keys() {
             if !Action::all().iter().any(|(_, n, _, _)| n == name) {
                 log::warn!("Acción de atajo desconocida: {name}");
             }
         }
-        Self { map, labels }
+        kb
+    }
+
+    /// Las combinaciones de `spec` que de verdad lanzan `action`: ni las que se quedó otra acción
+    /// ni las que no se entienden.
+    pub fn active<'a>(&'a self, action: Action, spec: &'a str) -> impl Iterator<Item = &'a str> {
+        spec.split(',')
+            .map(str::trim)
+            .filter(move |c| parse_combo(c).is_some_and(|c| self.map.get(&c) == Some(&action)))
     }
 
     pub fn lookup(&self, key: &Key, mods: ModifiersState) -> Option<Action> {
@@ -437,5 +512,54 @@ impl Keybindings {
                 .copied();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTRL_SHIFT: ModifiersState = ModifiersState::CONTROL.union(ModifiersState::SHIFT);
+
+    fn user(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn lo_del_usuario_gana_a_los_de_fabrica() {
+        let enter = Key::Named(NamedKey::Enter);
+        let kb = Keybindings::new(&HashMap::new());
+        assert_eq!(kb.lookup(&enter, CTRL_SHIFT), Some(Action::TogglePaneZoom));
+        let kb = Keybindings::new(&user(&[("split_right", "ctrl+shift+enter")]));
+        assert_eq!(kb.lookup(&enter, CTRL_SHIFT), Some(Action::SplitRight));
+        // La paleta no enseña en el zoom un atajo que ya no es suyo.
+        assert_eq!(kb.labels["split_right"], "ctrl+shift+enter");
+        assert_eq!(kb.labels["toggle_pane_zoom"], "");
+        // Si el usuario se lo da al zoom expresamente, sigue siendo del zoom.
+        let kb = Keybindings::new(&user(&[("toggle_pane_zoom", "ctrl+shift+enter")]));
+        assert_eq!(kb.lookup(&enter, CTRL_SHIFT), Some(Action::TogglePaneZoom));
+    }
+
+    #[test]
+    fn una_accion_sin_atajo_no_se_queda_con_el_mas() {
+        let mas = Key::Character("+".into());
+        for kb in [
+            Keybindings::new(&HashMap::new()),
+            Keybindings::new(&user(&[("copy_block", ""), ("settings", "ctrl+comma, ")])),
+        ] {
+            assert_eq!(kb.lookup(&mas, ModifiersState::empty()), None);
+            assert_eq!(
+                kb.lookup(&mas, ModifiersState::CONTROL),
+                Some(Action::FontBigger)
+            );
+        }
+        let kb = Keybindings::new(&user(&[("copy_block", "ctrl++")]));
+        assert_eq!(
+            kb.lookup(&mas, ModifiersState::CONTROL),
+            Some(Action::CopyBlock)
+        );
     }
 }

@@ -1567,10 +1567,216 @@ fn key_label(k: &str) -> String {
     }
 }
 
-/// Dibuja un atajo como teclas ("Ctrl" "Shift" "P") alineado a la derecha en `right`.
-/// Devuelve el ancho ocupado.
+/// Trazos propios en una retícula de 16 × 16; no dependen de la fuente ni del idioma.
+type Stroke = &'static [(u8, u8)];
+
+fn palette_icon(item: &crate::palette::Item) -> &'static [Stroke] {
+    use crate::keybindings::Action::*;
+    use crate::palette::Item;
+    const TAB: Stroke = &[(1, 14), (1, 2), (7, 2), (9, 5), (15, 5), (15, 14), (1, 14)];
+    const PANEL: Stroke = &[(1, 2), (15, 2), (15, 14), (1, 14), (1, 2)];
+    const BLOCK: Stroke = &[(4, 2), (1, 2), (1, 14), (4, 14)];
+    const PAGE: Stroke = &[(3, 5), (3, 15), (14, 15), (14, 5), (3, 5)];
+    const TEXT: Stroke = &[(1, 13), (5, 3), (9, 13)];
+    const UP: Stroke = &[(4, 9), (8, 5), (12, 9)];
+    const DOWN: Stroke = &[(4, 7), (8, 11), (12, 7)];
+    let a = match item {
+        Item::Theme(_) => return &[], // En su lugar se muestra la paleta del tema.
+        Item::Tab(_) => return &[TAB],
+        Item::Action(a) => a,
+    };
+    match a {
+        NewTab => &[TAB, &[(5, 9), (11, 9)], &[(8, 6), (8, 12)]],
+        CloseTab => &[&[(3, 3), (13, 13)], &[(3, 13), (13, 3)]],
+        NextTab => &[TAB, &[(7, 7), (10, 10), (7, 13)]],
+        PrevTab => &[TAB, &[(9, 7), (6, 10), (9, 13)]],
+        LastTab => &[
+            &[(5, 2), (1, 6), (5, 10)],
+            &[(1, 6), (12, 6), (14, 8), (14, 12), (12, 14), (7, 14)],
+        ],
+        MoveTabLeft => &[
+            &[(2, 2), (2, 14)],
+            &[(14, 8), (5, 8)],
+            &[(10, 3), (5, 8), (10, 13)],
+        ],
+        MoveTabRight => &[
+            &[(14, 2), (14, 14)],
+            &[(2, 8), (11, 8)],
+            &[(6, 3), (11, 8), (6, 13)],
+        ],
+        GotoTab(_) => &[TAB, &[(5, 9), (7, 11), (11, 7)]],
+        Copy => &[PAGE, &[(1, 11), (1, 1), (10, 1), (10, 3)]],
+        Paste => &[
+            &[(4, 3), (2, 3), (2, 15), (14, 15), (14, 3), (12, 3)],
+            &[(5, 1), (11, 1), (11, 5), (5, 5), (5, 1)],
+        ],
+        SelectAll => &[
+            PANEL,
+            &[(4, 5), (12, 5)],
+            &[(4, 8), (12, 8)],
+            &[(4, 11), (12, 11)],
+        ],
+        SelectVisible => &[PANEL, &[(4, 8), (7, 11), (12, 5)]],
+        FontBigger => &[
+            TEXT,
+            &[(3, 9), (7, 9)],
+            &[(9, 5), (15, 5)],
+            &[(12, 2), (12, 8)],
+        ],
+        FontSmaller => &[TEXT, &[(3, 9), (7, 9)], &[(9, 5), (15, 5)]],
+        FontReset => &[
+            TEXT,
+            &[(3, 9), (7, 9)],
+            &[(11, 8), (11, 4), (15, 4), (15, 8), (11, 8)],
+        ],
+        ScrollPageUp => &[UP, &[(4, 14), (8, 10), (12, 14)]],
+        ScrollPageDown => &[DOWN, &[(4, 2), (8, 6), (12, 2)]],
+        ScrollTop => &[UP, &[(8, 5), (8, 15)], &[(2, 1), (14, 1)]],
+        ScrollBottom => &[DOWN, &[(8, 1), (8, 11)], &[(2, 15), (14, 15)]],
+        ClearScrollback => &[
+            &[(1, 4), (15, 4)],
+            &[(5, 2), (11, 2)],
+            &[(3, 4), (4, 15), (12, 15), (13, 4)],
+            &[(8, 7), (8, 12)],
+        ],
+        ReloadConfig => &[
+            &[
+                (14, 6),
+                (10, 2),
+                (6, 2),
+                (2, 6),
+                (2, 10),
+                (6, 14),
+                (10, 14),
+                (14, 10),
+            ],
+            &[(14, 1), (14, 6), (9, 6)],
+        ],
+        CommandPalette => &[PANEL, &[(4, 5), (7, 8), (4, 11)], &[(9, 11), (12, 11)]],
+        NextTheme => &[&[(8, 1), (15, 8), (8, 15), (1, 8), (8, 1), (8, 15)]],
+        PrevBlock => &[BLOCK, &[(6, 10), (10, 6), (14, 10)]],
+        NextBlock => &[BLOCK, &[(6, 6), (10, 10), (14, 6)]],
+        PrevFailedBlock => &[UP, &[(8, 9), (8, 11)], &[(8, 14), (8, 15)]],
+        NextFailedBlock => &[DOWN, &[(8, 1), (8, 3)], &[(8, 5), (8, 6)]],
+        CopyBlockOutput => &[BLOCK, &[(5, 6), (15, 6)], &[(5, 10), (12, 10)]],
+        CopyBlockCommand => &[BLOCK, &[(5, 5), (8, 8), (5, 11)], &[(10, 11), (15, 11)]],
+        CopyBlock => &[
+            BLOCK,
+            &[(12, 2), (15, 2), (15, 14), (12, 14)],
+            &[(5, 6), (11, 6)],
+            &[(5, 10), (9, 10)],
+        ],
+        CopyBlockMarkdown => &[
+            &[(1, 12), (1, 4), (5, 9), (9, 4), (9, 12)],
+            &[(13, 4), (13, 12)],
+            &[(11, 10), (13, 12), (15, 10)],
+        ],
+        Settings => &[
+            &[(1, 5), (15, 5)],
+            &[(5, 2), (5, 8)],
+            &[(1, 11), (15, 11)],
+            &[(11, 8), (11, 14)],
+        ],
+        Appearance => &[
+            &[(1, 2), (15, 2), (15, 7), (1, 7), (1, 2)],
+            &[(13, 7), (13, 10), (8, 10), (8, 15)],
+        ],
+        RenameTab => &[
+            &[(2, 14), (3, 10), (12, 1), (15, 4), (6, 13), (2, 14)],
+            &[(10, 3), (13, 6)],
+            &[(9, 14), (15, 14)],
+        ],
+        ToggleAgents => &[
+            &[(1, 5), (15, 5), (15, 14), (1, 14), (1, 5)],
+            &[(8, 2), (8, 5)],
+            &[(5, 8), (5, 10)],
+            &[(11, 8), (11, 10)],
+        ],
+        TogglePorts => &[
+            &[(2, 6), (14, 6), (14, 9), (11, 12), (5, 12), (2, 9), (2, 6)],
+            &[(5, 1), (5, 6)],
+            &[(11, 1), (11, 6)],
+            &[(8, 12), (8, 15)],
+        ],
+        ToggleChanges => &[
+            &[(3, 1), (10, 1), (14, 5), (14, 15), (3, 15), (3, 1)],
+            &[(6, 6), (10, 6)],
+            &[(8, 4), (8, 8)],
+            &[(6, 11), (10, 11)],
+        ],
+        AgentStats => &[
+            &[(2, 12), (2, 9)],
+            &[(6, 12), (6, 3)],
+            &[(10, 12), (10, 7)],
+            &[(14, 12), (14, 1)],
+            &[(1, 15), (15, 15)],
+        ],
+        Search => &[
+            &[
+                (3, 2),
+                (9, 2),
+                (12, 5),
+                (12, 9),
+                (9, 12),
+                (3, 12),
+                (1, 9),
+                (1, 5),
+                (3, 2),
+            ],
+            &[(11, 11), (15, 15)],
+        ],
+        SplitRight => &[PANEL, &[(8, 2), (8, 14)]],
+        SplitDown => &[PANEL, &[(1, 8), (15, 8)]],
+        TogglePaneZoom => &[
+            &[(1, 6), (1, 1), (6, 1)],
+            &[(10, 1), (15, 1), (15, 6)],
+            &[(15, 10), (15, 15), (10, 15)],
+            &[(6, 15), (1, 15), (1, 10)],
+        ],
+        DetachPane => &[
+            &[(8, 3), (2, 3), (2, 14), (13, 14), (13, 8)],
+            &[(7, 9), (15, 1)],
+            &[(9, 1), (15, 1), (15, 7)],
+        ],
+        FocusLeft => &[&[(14, 8), (2, 8)], &[(7, 3), (2, 8), (7, 13)]],
+        FocusRight => &[&[(2, 8), (14, 8)], &[(9, 3), (14, 8), (9, 13)]],
+        FocusUp => &[&[(8, 14), (8, 2)], &[(3, 7), (8, 2), (13, 7)]],
+        FocusDown => &[&[(8, 2), (8, 14)], &[(3, 9), (8, 14), (13, 9)]],
+    }
+}
+
+fn draw_palette_icon(p: &mut Painter, strokes: &[Stroke], tile: [f32; 3], c: Rgb) {
+    let [x, y, size] = tile;
+    let unit = size / 24.0;
+    for stroke in strokes {
+        for pair in stroke.windows(2) {
+            let at = |v: u8| (v as f32 + 4.0) * unit;
+            let [(a, b), (d, e)] = [pair[0], pair[1]];
+            p.line(
+                x + at(a),
+                y + at(b),
+                x + at(d),
+                y + at(e),
+                1.55 * unit,
+                c,
+                1.0,
+            );
+        }
+    }
+}
+
+/// En Flotante se reserva primero la etiqueta, después el atajo completo y por
+/// último el icono. En Clásica (sin presupuesto) se conserva el reparto de siempre.
+fn palette_extras(budget: Option<(f32, f32)>, keys: f32) -> (bool, bool) {
+    match budget {
+        Some((room, icon)) => (keys <= room, keys + icon <= room),
+        None => (true, false),
+    }
+}
+
+/// Dibuja el atajo a la derecha y devuelve el ancho ocupado y si cabe el icono.
 #[allow(clippy::too_many_arguments)]
-pub fn keycaps(
+fn keycaps(
     p: &mut Painter,
     right: f32,
     y: f32,
@@ -1578,25 +1784,132 @@ pub fn keycaps(
     combo: &str,
     theme: &Theme,
     s: f32,
-) -> f32 {
+    budget: Option<(f32, f32)>,
+) -> (f32, bool) {
     if combo.is_empty() {
-        return 0.0;
+        return (0.0, palette_extras(budget, 0.0).1);
     }
-    let keys: Vec<String> = combo.split('+').map(|k| key_label(k.trim())).collect();
     let pad = (6.0 * s).round();
     let gap = (4.0 * s).round();
     let kh = (20.0 * s).round();
     let ky = (y + (h - kh) / 2.0).round();
+    let mut total = -gap;
+    let keys: Vec<_> = combo
+        .split('+')
+        .map(|k| {
+            let label = key_label(k.trim());
+            let tw = p.ui_measure(&label);
+            let w = (tw + 2.0 * pad).max(kh).round();
+            total += w + gap;
+            (label, tw, w)
+        })
+        .collect();
+    let (show_keys, icon) = palette_extras(budget, total);
+    if !show_keys {
+        return (0.0, false);
+    }
     let mut x = right;
-    for k in keys.iter().rev() {
-        let tw = p.ui_measure(k);
-        let w = (tw + 2.0 * pad).max(kh).round();
+    for (k, tw, w) in keys.into_iter().rev() {
         x -= w;
         p.rounded(x, ky, w, kh, theme.foreground, 0.08, (5.0 * s).round());
-        p.ui_text_in((x + (w - tw) / 2.0).round(), ky, kh, k, dim(theme), w);
+        p.ui_text_in((x + (w - tw) / 2.0).round(), ky, kh, &k, dim(theme), w);
         x -= gap;
     }
-    right - x - gap
+    (total, icon)
+}
+
+/// En una ventana baja se reserva espacio para los resultados antes que para la ayuda.
+struct PaletteLayout {
+    margin: f32,
+    pad_y: f32,
+    row_h: f32,
+    input_h: f32,
+    visible: usize,
+    list_h: f32,
+    foot_h: f32,
+}
+
+fn palette_layout(available: f32, s: f32, floating: bool, count: usize) -> PaletteLayout {
+    let area = available.max(0.0).floor();
+    let row_h = (36.0 * s).round().max(1.0);
+    let input_h = (50.0 * s)
+        .round()
+        .min((area - row_h).max((24.0 * s).round()))
+        .min(area);
+    let room = area - input_h;
+    let pad_y = ((room - row_h) / 2.0)
+        .floor()
+        .clamp(0.0, (10.0 * s).round());
+    let capacity = ((room - pad_y * 2.0) / row_h).floor() as usize;
+    let visible = count.min(MAX_VISIBLE).min(capacity);
+    let list_h = if visible > 0 {
+        visible as f32 * row_h + pad_y * 2.0
+    } else {
+        0.0
+    };
+    let footer = (34.0 * s).round();
+    let foot_h = if floating && room - list_h >= footer {
+        footer
+    } else {
+        0.0
+    };
+    let margin = ((room - list_h - foot_h) / 2.0)
+        .floor()
+        .min((48.0 * s).round());
+    PaletteLayout {
+        margin,
+        pad_y,
+        row_h,
+        input_h,
+        visible,
+        list_h,
+        foot_h,
+    }
+}
+
+impl PaletteLayout {
+    fn bounds(&self, width: f32, top: f32, s: f32) -> [f32; 4] {
+        let w = (600.0 * s)
+            .min(width - 32.0 * s)
+            .max(200.0 * s)
+            .round()
+            .min(width);
+        [
+            ((width - w) / 2.0).round(),
+            top + self.margin,
+            w,
+            self.input_h + self.list_h + self.foot_h,
+        ]
+    }
+
+    fn hit(&self, bounds: [f32; 4], start: usize, pos: (f32, f32)) -> crate::palette::PointerHit {
+        use crate::palette::PointerHit::*;
+        let [x, y, w, h] = bounds;
+        if !(x..x + w).contains(&pos.0) || !(y..y + h).contains(&pos.1) {
+            return Outside;
+        }
+        let offset = pos.1 - (y + self.input_h + self.pad_y);
+        if offset >= 0.0 && offset < self.row_h * self.visible as f32 {
+            return Row(start + (offset / self.row_h) as usize);
+        }
+        Panel
+    }
+}
+
+pub fn palette_hit(
+    pal: &Palette,
+    viewport: [f32; 3],
+    s: f32,
+    floating: bool,
+    pos: (f32, f32),
+) -> crate::palette::PointerHit {
+    let [width, height, top] = viewport;
+    let layout = palette_layout(height - top, s, floating, pal.filtered.len());
+    layout.hit(
+        layout.bounds(width, top, s),
+        pal.scroll_start(layout.visible),
+        pos,
+    )
 }
 
 pub fn draw_palette(
@@ -1609,26 +1922,24 @@ pub fn draw_palette(
     scale: f32,
 ) {
     let s = scale;
-    // Interfaz Flotante: una hoja más redondeada, con muestras de los temas y la ayuda abajo.
+    // Interfaz Flotante: una hoja con iconos, muestras de los temas y la ayuda abajo.
     let chrome = crate::chrome::Chrome::new(&theme.style, s);
     let floating = chrome.floating;
     let dim_bg = if floating { chrome.dim } else { 0.35 };
     p.rect(0.0, 0.0, width, height, Rgb(0, 0, 0), dim_bg);
 
-    let box_w = (600.0 * s).min(width - 32.0 * s).max(200.0 * s).round();
-    let x = ((width - box_w) / 2.0).round();
-    let y = (top + 48.0 * s).round();
+    let layout = palette_layout(height - top, s, floating, pal.filtered.len());
+    let [x, y, box_w, box_h] = layout.bounds(width, top, s);
     let pad = (10.0 * s).round();
-    let row_h = (36.0 * s).round();
-    let input_h = (50.0 * s).round();
-    let visible = pal.filtered.len().min(MAX_VISIBLE);
-    let list_h = if visible > 0 {
-        visible as f32 * row_h + pad * 2.0
-    } else {
-        0.0
-    };
-    let foot_h = if floating { (34.0 * s).round() } else { 0.0 };
-    let box_h = input_h + list_h + foot_h;
+    let PaletteLayout {
+        pad_y,
+        row_h,
+        input_h,
+        visible,
+        list_h,
+        foot_h,
+        ..
+    } = layout;
     let panel = surface(theme, 0.05);
     let radius = if floating {
         chrome.sheet
@@ -1636,15 +1947,24 @@ pub fn draw_palette(
         (12.0 * s).round()
     };
     p.card(x, y, box_w, box_h, panel, theme.foreground, radius, s);
-    if floating {
+    if foot_h > 0.0 {
         let fy = y + input_h + list_h;
         p.rect(x, fy, box_w, s.round().max(1.0), theme.foreground, 0.06);
+        let room = box_w - 4.0 * pad;
+        let help = [
+            "↑↓ elegir    RePág/AvPág saltar    Intro aceptar    Esc cerrar",
+            "↑↓ elegir    Intro aceptar    Esc cerrar",
+            "↑↓    Intro    Esc",
+        ]
+        .into_iter()
+        .find(|text| p.ui_measure_v(text, UiVariant::Small) <= room)
+        .unwrap_or("Esc");
         p.ui_text_v(
             x + 2.0 * pad,
             (fy + (foot_h - p.ui_line_h(UiVariant::Small)) / 2.0).round(),
-            "↑↓ elegir    Intro ejecutar    Esc cerrar",
+            help,
             dim(theme),
-            box_w - 4.0 * pad,
+            room,
             UiVariant::Small,
         );
     }
@@ -1659,7 +1979,7 @@ pub fn draw_palette(
             tx,
             y,
             input_h,
-            "Buscar acciones y temas…",
+            "Buscar acciones, temas y pestañas (@)…",
             dimc,
             box_w - 60.0 * s,
         );
@@ -1694,11 +2014,11 @@ pub fn draw_palette(
     }
 
     // Resultados
-    let start = pal.scroll_start();
+    let start = pal.scroll_start(visible);
     for row in 0..visible {
         let idx = start + row;
         let Some(e) = pal.entry(idx) else { break };
-        let ry = y + input_h + pad + row as f32 * row_h;
+        let ry = y + input_h + pad_y + row as f32 * row_h;
         if idx == pal.selected {
             p.rounded(
                 x + pad,
@@ -1714,27 +2034,33 @@ pub fn draw_palette(
                 },
             );
         }
-        let kw = keycaps(p, x + box_w - pad * 2.0, ry, row_h, &e.hint, theme, s);
-        // Flotante: delante de cada tema, una muestra con su fondo y su color de acento.
         let mut lx = x + pad * 2.0;
-        if let (true, crate::palette::Item::Theme(name)) = (floating, &e.item) {
-            if let Some(t) = Theme::builtin(name) {
-                let k = (row_h - 12.0 * s).round();
-                let (sx, sy) = (lx, (ry + (row_h - k) / 2.0).round());
-                let rr = (5.0 * s).round();
-                p.rounded(sx, sy, k, k, t.background, 1.0, rr);
-                p.rounded(
-                    sx + k * 0.5,
-                    sy + k * 0.5,
-                    k * 0.5,
-                    k * 0.5,
-                    t.accent,
-                    1.0,
-                    rr * 0.6,
-                );
-                p.outline(sx, sy, k, k, theme.foreground, 0.12, rr, s.round().max(1.0));
-                lx += k + pad;
+        let right = x + box_w - pad * 2.0;
+        let k = (row_h - 12.0 * s).round();
+        let budget = floating.then(|| (right - pad - lx - p.ui_measure(&e.label), k + pad));
+        let (kw, icon) = keycaps(p, right, ry, row_h, &e.hint, theme, s, budget);
+        if icon {
+            let (sx, sy) = (lx, (ry + (row_h - k) / 2.0).round());
+            let rr = (5.0 * s).round();
+            if let crate::palette::Item::Theme(name) = &e.item {
+                if let Some(t) = Theme::builtin(name) {
+                    p.rounded(sx, sy, k, k, t.background, 1.0, rr);
+                    p.rounded(
+                        sx + k * 0.5,
+                        sy + k * 0.5,
+                        k * 0.5,
+                        k * 0.5,
+                        t.accent,
+                        1.0,
+                        rr * 0.6,
+                    );
+                    p.outline(sx, sy, k, k, theme.foreground, 0.12, rr, s.round().max(1.0));
+                }
+            } else {
+                p.rounded(sx, sy, k, k, theme.foreground, 0.06, rr);
+                draw_palette_icon(p, palette_icon(&e.item), [sx, sy, k], theme.foreground);
             }
+            lx += k + pad;
         }
         p.ui_text_in(
             lx,
@@ -1744,5 +2070,115 @@ pub fn draw_palette(
             theme.foreground,
             x + box_w - pad * 3.0 - kw - lx,
         );
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn iconos_de_paleta_completos_y_dentro_del_recuadro() {
+        use crate::keybindings::Action;
+        use crate::palette::Item;
+        let mut icons = std::collections::HashSet::new();
+        for (action, name, ..) in Action::all() {
+            if matches!(action, Action::GotoTab(_) | Action::CommandPalette) {
+                continue;
+            }
+            let paths = palette_icon(&Item::Action(action));
+            assert!(!paths.is_empty(), "{name}");
+            assert!(icons.insert(paths), "icono repetido en {name}");
+            for path in paths {
+                assert!(path.len() >= 2, "{name}");
+                assert!(path.windows(2).all(|p| p[0] != p[1]), "{name}");
+                assert!(path.iter().all(|&(x, y)| x <= 16 && y <= 16), "{name}");
+            }
+        }
+        assert!(!palette_icon(&Item::Tab(1)).is_empty());
+        assert!(palette_icon(&Item::Theme("farol")).is_empty());
+    }
+
+    #[test]
+    fn la_etiqueta_y_el_atajo_tienen_prioridad_sobre_el_icono() {
+        for s in [1.0, 1.25, 2.0] {
+            let icon = (24.0_f32 * s).round() + (10.0_f32 * s).round();
+            let keys = 96.0 * s;
+            assert_eq!(palette_extras(None, keys), (true, false));
+            for room in [
+                -1.0,
+                0.0,
+                keys - 1.0,
+                keys,
+                keys + icon - 1.0,
+                keys + icon,
+                500.0,
+            ] {
+                for kw in [0.0, keys] {
+                    let (show, badge) = palette_extras(Some((room, icon)), kw);
+                    let used = if show { kw } else { 0.0 } + if badge { icon } else { 0.0 };
+                    assert!(used <= room.max(0.0));
+                    assert_eq!(show, room >= kw);
+                    assert_eq!(badge, room >= kw + icon);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paleta_cada_clic_corresponde_a_la_fila_pintada_y_no_a_los_margenes() {
+        use crate::palette::PointerHit::*;
+        for s in [1.0, 1.25, 2.0] {
+            for floating in [true, false] {
+                for (width, height, top) in [
+                    (150.0, 70.0, 0.0),
+                    (600.0, 160.0, 42.0),
+                    (900.0, 700.0, 36.0),
+                ] {
+                    for count in [0, 2, 60] {
+                        let p = palette_layout((height - top) * s, s, floating, count);
+                        let bounds = p.bounds(width * s, top * s, s);
+                        let [x, y, w, h] = bounds;
+                        assert!(x >= 0.0 && x + w <= width * s);
+                        let hit = |hx, hy| p.hit(bounds, 12, (hx, hy));
+                        assert_eq!(hit(x + w, y), Outside);
+                        assert_eq!(hit(x, y + h), Outside);
+                        assert_eq!(hit(x, y), Panel);
+                        let rows_y = y + p.input_h + p.pad_y;
+                        for row in 0..p.visible {
+                            let ry = rows_y + row as f32 * p.row_h;
+                            assert_eq!(hit(x, ry), Row(12 + row));
+                            assert_eq!(hit(x + w - 1.0, ry + p.row_h - 0.5), Row(12 + row));
+                        }
+                        assert!(!matches!(
+                            hit(x, rows_y + p.visible as f32 * p.row_h),
+                            Row(_)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn en_ventanas_bajas_caben_las_filas_antes_que_la_ayuda() {
+        for s in [1.0, 1.25, 2.0] {
+            for height in [0.0, 25.0, 60.0, 86.0, 106.0, 145.0, 330.0, 900.0] {
+                for count in [0, 1, 20] {
+                    let area = height * s;
+                    let p = palette_layout(area, s, true, count);
+                    assert!(p.margin >= 0.0 && p.margin + p.input_h + p.list_h + p.foot_h <= area);
+                    assert_eq!(p.visible, palette_layout(area, s, false, count).visible);
+                    assert!(p.visible <= count.min(MAX_VISIBLE));
+                    if count > 0 && height >= 60.0 {
+                        assert!(p.visible > 0);
+                    }
+                    if count > 0 && height == 86.0 {
+                        assert_eq!(p.foot_h, 0.0);
+                    }
+                }
+            }
+        }
+        assert_eq!(palette_layout(900.0, 1.0, true, 20).visible, MAX_VISIBLE);
     }
 }

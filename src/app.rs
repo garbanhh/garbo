@@ -55,6 +55,7 @@ pub enum BlockPart {
     Output,
     Command,
     Whole,
+    Markdown,
 }
 
 pub struct App {
@@ -135,7 +136,6 @@ pub struct State {
     /// Cuándo devolver al sistema la memoria que ya no se usa (`platform::trim_memory`): una vez
     /// tras arrancar y tras cerrar pestañas o paneles. Solo en Windows.
     pub trim_at: Option<Instant>,
-    pub scroll_accum: f32,
     pub last_ws: WindowSize,
     /// La ventana se creó con la barra de título del sistema. Cambiar el ajuste se aplica al
     /// reiniciar: hasta entonces la barra de Garbo (con sus botones de ventana) sigue como está.
@@ -193,6 +193,17 @@ impl PaneGeo {
     /// Alto en el que se ven las filas: el del panel sin sus márgenes.
     pub fn room(&self) -> f32 {
         self.rect[3] - 2.0 * (self.y - self.rect[1])
+    }
+}
+
+/// Con un solo panel visible, también al ampliarlo, basta con tomar prestado su id.
+/// Con varios se aplana el árbol para no recorrerlo por cada terminal de otras pestañas.
+fn visible_ids(view: Option<&crate::panes::Layout>) -> std::borrow::Cow<'_, [u64]> {
+    use std::borrow::Cow;
+    match view {
+        None => Cow::Borrowed(&[]),
+        Some(crate::panes::Layout::Leaf(id)) => Cow::Borrowed(std::slice::from_ref(id)),
+        Some(layout) => Cow::Owned(layout.leaves()),
     }
 }
 
@@ -263,7 +274,6 @@ impl App {
             cursor_on: true,
             next_blink: now,
             trim_at: cfg!(windows).then(|| now + TRIM_AFTER_START),
-            scroll_accum: 0.0,
             last_ws: WindowSize {
                 num_lines: 0,
                 num_cols: 0,
@@ -313,7 +323,7 @@ impl App {
         }
         // Igual con la paleta de comandos, con lo buscado ya escrito.
         if let Ok(q) = std::env::var("GARBO_OPEN_PALETTE") {
-            let mut pal = Palette::new(&self.keys);
+            let mut pal = self.command_palette();
             pal.query = q;
             pal.refilter();
             self.st().palette = Some(pal);
@@ -452,10 +462,10 @@ impl App {
         } = crate::chrome::areas(w, h, edges, panel_w, changes_w, &chrome);
         let gap = chrome.pane_gap(st.scale);
         let (panes, dividers) = match st.groups.get(st.group) {
-            Some(g) => (
-                self.pane_geos(&g.layout, area, gap),
-                g.layout.dividers(area, gap),
-            ),
+            Some(g) => {
+                let view = g.view();
+                (self.pane_geos(&view, area, gap), view.dividers(area, gap))
+            }
             None => (Vec::new(), Vec::new()),
         };
         let focus = panes
@@ -563,7 +573,7 @@ impl App {
             let gap = geo.chrome.pane_gap(st.scale);
             st.groups
                 .iter()
-                .flat_map(|g| self.pane_geos(&g.layout, area, gap))
+                .flat_map(|g| self.pane_geos(&g.view(), area, gap))
                 .map(|p| (p.idx, p.ws))
                 .collect()
         };
@@ -590,6 +600,12 @@ impl App {
     }
 
     pub fn new_tab(&mut self) {
+        self.create_tab(|_| {});
+    }
+
+    /// El callback solo recibe el PTY recién creado; al fallar, la sesión que
+    /// estaba en primer plano nunca recibe la orden destinada a la nueva.
+    fn create_tab(&mut self, on_ready: impl FnOnce(&Tab)) {
         let cwd = self.active_tab().and_then(Tab::cwd);
         let proxy = self.proxy.clone();
         let cfg = self.cfg.clone();
@@ -609,10 +625,13 @@ impl App {
         };
         match Tab::spawn(id, &cfg, ws, cwd, proxy) {
             Ok(tab) => {
+                on_ready(&tab);
                 let st = self.st();
                 st.tabs.push(tab);
+                crate::panes::remember_tab(&mut st.groups, st.group);
                 st.groups.push(crate::panes::Group::new(id));
                 st.group = st.groups.len() - 1;
+                st.drag = None;
                 st.search = None;
                 self.sync_active();
                 self.st().last_ws.num_cols = 0; // fuerza resize con la geometría real
@@ -630,9 +649,9 @@ impl App {
         let proxy = self.proxy.clone();
         let cfg = self.cfg.clone();
         let st = self.st();
-        let Some(focus) = st.groups.get(st.group).map(|g| g.focus) else {
+        if st.groups.get(st.group).is_none() {
             return;
-        };
+        }
         let id = st.next_id;
         st.next_id += 1;
         let ws = st.last_ws;
@@ -640,9 +659,8 @@ impl App {
             Ok(tab) => {
                 let st = self.st();
                 st.tabs.push(tab);
-                let g = &mut st.groups[st.group];
-                g.layout.split(focus, id, side);
-                g.focus = id;
+                st.groups[st.group].split(id, side);
+                st.drag = None;
                 st.search = None;
                 self.sync_active();
                 self.relayout();
@@ -652,19 +670,51 @@ impl App {
         }
     }
 
-    /// Pasa el foco al panel vecino en esa dirección.
+    fn toggle_pane_zoom(&mut self) {
+        let st = self.st();
+        if st
+            .groups
+            .get_mut(st.group)
+            .is_some_and(crate::panes::Group::toggle_zoom)
+        {
+            self.relayout_active_pane();
+        }
+    }
+
+    /// Se mueve la hoja del árbol, nunca el terminal de `tabs`: se mantienen
+    /// el PTY, el proceso en marcha, el historial y el id de la búsqueda.
+    fn detach_pane(&mut self) {
+        let st = self.st();
+        let Some(next) = crate::panes::detach_pane(&mut st.groups, st.group) else {
+            return;
+        };
+        st.group = next;
+        st.tab_click = None;
+        st.hover = None;
+        st.rename = None;
+        st.menu = None;
+        st.menu_auto = None;
+        self.relayout_active_pane();
+        self.update_title();
+    }
+
+    /// Al ampliar o separar un panel se conserva su foco. La búsqueda se
+    /// vuelve a indexar tras el reflujo en `Search::highlights`.
+    fn relayout_active_pane(&mut self) {
+        self.st().drag = None;
+        self.close_stats();
+        self.relayout();
+    }
+
+    /// Busca el vecino en el reparto real aunque esté oculto por el zoom.
     pub fn focus_pane(&mut self, dir: crate::panes::Dir) {
         let geo = self.geometry();
         let st = self.st();
-        let rects: Vec<(u64, crate::panes::Rect)> = geo
-            .panes
-            .iter()
-            .map(|p| (st.tabs[p.idx].id, p.rect))
-            .collect();
-        let Some(from) = st.tabs.get(st.active).map(|t| t.id) else {
+        let Some(g) = st.groups.get(st.group) else {
             return;
         };
-        if let Some(to) = crate::panes::neighbor(&rects, from, dir) {
+        let rects = g.layout.rects(geo.area, geo.chrome.pane_gap(st.scale));
+        if let Some(to) = crate::panes::neighbor(&rects, g.focus, dir) {
             if let Some(i) = st.tabs.iter().position(|t| t.id == to) {
                 self.select_tab(i);
             }
@@ -679,25 +729,18 @@ impl App {
             return st.tabs.is_empty();
         };
         st.tabs.remove(idx);
+        if st.search.as_ref().is_some_and(|s| s.tab == id) {
+            st.search = None;
+        }
         if let Some(g) = st.groups.iter().position(|g| g.layout.contains(id)) {
-            let layout = std::mem::replace(&mut st.groups[g].layout, crate::panes::Layout::Leaf(0));
-            match layout.remove(id) {
-                Some(rest) => {
-                    let group = &mut st.groups[g];
-                    if group.focus == id {
-                        group.focus = rest.leaves()[0];
-                    }
-                    group.layout = rest;
-                }
-                None => {
-                    st.groups.remove(g);
-                    // El campo del nombre apuntaba a esta pestaña o a una que se ha movido.
-                    if st.rename.as_ref().is_some_and(|r| r.group >= g) {
-                        st.rename = None;
-                    }
-                    if g < st.group || st.group >= st.groups.len() {
-                        st.group = st.group.saturating_sub(1);
-                    }
+            if g == st.group {
+                st.drag = None;
+            }
+            if !st.groups[g].remove(id) {
+                st.group = crate::panes::remove_group(&mut st.groups, st.group, g);
+                // El campo del nombre apuntaba a esta pestaña o a una que se ha movido.
+                if st.rename.as_ref().is_some_and(|r| r.group >= g) {
+                    st.rename = None;
                 }
             }
         }
@@ -746,13 +789,20 @@ impl App {
         let Some(g) = st.groups.iter().position(|g| g.layout.contains(id)) else {
             return;
         };
-        st.group = g;
-        st.groups[g].focus = id;
+        if st.group != g {
+            crate::panes::remember_tab(&mut st.groups, st.group);
+            st.group = g;
+        }
+        let restored = st.groups[g].select(id);
         if idx != st.active {
+            st.drag = None;
             st.active = idx;
             st.search = None;
             st.window.request_redraw();
             self.update_title();
+        }
+        if restored {
+            self.relayout();
         }
     }
 
@@ -917,12 +967,7 @@ impl App {
                     Err(e) => log::warn!("No se pudo abrir {:?}: {e}", cmd),
                 }
             }
-            Open::InTab(cmd) => {
-                self.new_tab();
-                if let Some(tab) = self.active_tab() {
-                    tab.input(format!("{cmd}\r").into_bytes());
-                }
-            }
+            Open::InTab(cmd) => self.create_tab(|tab| tab.input(format!("{cmd}\r").into_bytes())),
         }
     }
 
@@ -1004,7 +1049,14 @@ impl App {
             self.cfg.font.fallback.clone(),
             self.cfg.font.line_height,
         );
-        self.cfg = Config::load();
+        let Some(path) = Config::path() else {
+            log::error!("Configuración sin cambios: no se encontró su carpeta");
+            return;
+        };
+        if let Err(e) = self.cfg.reload_at(&path) {
+            log::error!("Configuración sin cambios: {}: {e}", path.display());
+            return;
+        }
         self.theme = self.cfg.theme();
         self.keys = Keybindings::new(&self.cfg.keybindings);
         let cfg = self.cfg.clone();
@@ -1073,6 +1125,13 @@ impl App {
                     self.select_group(g);
                 }
             }
+            Action::LastTab => {
+                let st = self.st();
+                if let Some(i) = crate::panes::last_tab(&st.groups, st.group) {
+                    self.close_stats();
+                    self.select_group(i);
+                }
+            }
             Action::MoveTabLeft | Action::MoveTabRight => {
                 let st = self.st();
                 let i = st.group;
@@ -1094,10 +1153,30 @@ impl App {
             }
             Action::SplitRight => self.split(true),
             Action::SplitDown => self.split(false),
+            Action::TogglePaneZoom => self.toggle_pane_zoom(),
+            Action::DetachPane => self.detach_pane(),
             Action::FocusLeft => self.focus_pane(crate::panes::Dir::Left),
             Action::FocusRight => self.focus_pane(crate::panes::Dir::Right),
             Action::FocusUp => self.focus_pane(crate::panes::Dir::Up),
             Action::FocusDown => self.focus_pane(crate::panes::Dir::Down),
+            Action::SelectAll | Action::SelectVisible => {
+                self.close_stats();
+                let geo = self.geometry();
+                let st = self.st.as_mut().unwrap();
+                if let (Some(tab), Some(pane)) = (
+                    st.tabs.get_mut(st.active),
+                    geo.panes.iter().find(|p| p.idx == st.active),
+                ) {
+                    let gaps = self.theme.style.gaps(st.scale);
+                    tab.select_text((action == Action::SelectVisible).then_some((
+                        pane,
+                        st.glyphs.fonts.metrics.height,
+                        gaps,
+                    )));
+                    st.selecting = false;
+                    st.window.request_redraw();
+                }
+            }
             Action::Copy => {
                 // Sin texto seleccionado pero con un bloque seleccionado: se copia el bloque.
                 let st = self.st();
@@ -1155,11 +1234,14 @@ impl App {
                 st.window.request_redraw();
             }
             Action::TogglePorts => self.toggle_panel(false),
-            Action::PrevBlock => self.goto_block(-1),
-            Action::NextBlock => self.goto_block(1),
+            Action::PrevBlock => self.goto_block(-1, false),
+            Action::NextBlock => self.goto_block(1, false),
+            Action::PrevFailedBlock => self.goto_block(-1, true),
+            Action::NextFailedBlock => self.goto_block(1, true),
             Action::CopyBlockOutput => self.copy_block(BlockPart::Output),
             Action::CopyBlockCommand => self.copy_block(BlockPart::Command),
             Action::CopyBlock => self.copy_block(BlockPart::Whole),
+            Action::CopyBlockMarkdown => self.copy_block(BlockPart::Markdown),
             Action::Paste => self.paste(false),
             Action::FontBigger => {
                 let pt = self.st().font_pt + 1.0;
@@ -1186,13 +1268,9 @@ impl App {
             }
             Action::ReloadConfig => self.reload_config(),
             Action::CommandPalette => {
-                let keys = &self.keys;
-                let st = self.st.as_mut().unwrap();
-                st.palette = if st.palette.is_some() {
-                    None
-                } else {
-                    Some(Palette::new(keys))
-                };
+                let next = self.st().palette.is_none().then(|| self.command_palette());
+                let st = self.st();
+                st.palette = next;
                 st.window.request_redraw();
             }
             Action::NextTheme => {
@@ -1207,26 +1285,29 @@ impl App {
         false
     }
 
-    /// Recalcula agentes y directorios de todas las pestañas. Barato: una llamada al sistema por
-    /// pestaña, y la identificación del proceso como mucho cada 700 ms.
+    /// Recalcula agentes y directorios de todas las pestañas. Se identifica el proceso como
+    /// mucho cada 700 ms, pero los informes de un agente activo se atienden en cada vuelta.
     pub fn refresh_sessions(&mut self) -> bool {
         let now = Instant::now();
         let Some(st) = self.st.as_mut() else {
             return false;
         };
-        let focused = st.focused;
+        let mut working = false;
         let mut changed = false;
         let agents_panel = st.panel.agents;
         let ncfg = &self.cfg.notifications;
         let min_work = std::time::Duration::from_secs(ncfg.min_work_secs);
-        let visible: Vec<u64> = st
+        let view = st
             .groups
             .get(st.group)
-            .map(|g| g.layout.leaves())
-            .unwrap_or_default();
+            .filter(|_| st.focused)
+            .map(|g| g.view());
+        let visible = visible_ids(view.as_deref());
         for tab in st.tabs.iter_mut() {
-            let viewing = focused && visible.contains(&tab.id);
+            let viewing = visible.contains(&tab.id);
             changed |= tab.refresh_session(viewing, now);
+            let is_working = tab.session.is_working();
+            working |= is_working;
             if agents_panel {
                 changed |= tab.refresh_subagents(now);
             }
@@ -1244,19 +1325,18 @@ impl App {
                 Some(State::Blocked) => Activity::Blocked,
                 Some(State::Done | State::Error) => Activity::Finished,
                 Some(State::Idle) => Activity::Idle,
-                None if tab.session.is_working() => Activity::Working,
+                None if is_working => Activity::Working,
                 None => Activity::Quiet,
             };
             let alive = tab.session.status != crate::sessions::Status::Exited;
             let agent = tab.session.agent.filter(|_| alive);
-            let dir = crate::terminal::short_dir(&tab.cwd_label);
             let mut notice = None;
             if let Some(worked) = tab.notice.update(activity, min_work, now) {
                 if let Some(agent) = agent.filter(|_| crate::notify::wanted(ncfg, viewing)) {
                     notice = Some(crate::notify::notice_text(
                         agent.name,
                         tab.agent_task().unwrap_or(tab.label()),
-                        &dir,
+                        &crate::terminal::short_dir(&tab.cwd_label),
                         worked,
                     ));
                 }
@@ -1272,7 +1352,7 @@ impl App {
                         kind,
                         tab.session.detail.as_deref(),
                         tab.agent_task().unwrap_or(tab.label()),
-                        &dir,
+                        &crate::terminal::short_dir(&tab.cwd_label),
                     ));
                 }
             }
@@ -1294,7 +1374,6 @@ impl App {
         }
         // Animación del indicador "trabajando", solo mientras algún agente trabaja: ~7 fps los
         // puntos, ~12 las que se mueven suave y ninguno la fija (`tabs::Working::frame`).
-        let working = st.tabs.iter().any(|t| t.session.is_working());
         let frame = self.cfg.tabs.working.frame();
         if working && frame.is_some_and(|f| now.duration_since(st.last_anim) >= f) {
             st.last_anim = now;
@@ -1467,19 +1546,14 @@ impl App {
     /// por terminal visible.
     pub fn refresh_git(&mut self) {
         let Some(st) = self.st.as_mut() else { return };
-        let visible: Vec<u64> = st
-            .groups
-            .get(st.group)
-            .map(|g| g.layout.leaves())
-            .unwrap_or_default();
-        for tab in st.tabs.iter().filter(|t| visible.contains(&t.id)) {
+        let view = st.groups.get(st.group).map(|g| g.view());
+        let visible = visible_ids(view.as_deref());
+        for tab in &st.tabs {
             // Por ssh, el repositorio de la carpeta de este equipo no es el del servidor.
-            let prompt = tab
-                .blocks
-                .lock()
-                .unwrap()
-                .idle_current()
-                .filter(|_| !tab.session.remote);
+            if tab.session.remote || !visible.contains(&tab.id) {
+                continue;
+            }
+            let prompt = tab.blocks.lock().unwrap().idle_current();
             st.git.track(tab.id, prompt, || tab.cwd());
         }
         if st.git.tracked() > st.tabs.len() {
@@ -1766,7 +1840,7 @@ impl App {
     }
 
     /// Selecciona el bloque anterior/siguiente y hace scroll hasta él si no está a la vista.
-    pub fn goto_block(&mut self, dir: i32) {
+    fn goto_block(&mut self, dir: i32, errors_only: bool) {
         let st = self.st();
         let Some(tab) = st.tabs.get_mut(st.active) else {
             return;
@@ -1785,11 +1859,20 @@ impl App {
         let pos = tab
             .selected_block
             .and_then(|id| nav.iter().position(|a| a.id == id));
-        let next = match (pos, dir < 0) {
-            (Some(i), true) => Some(i.saturating_sub(1)),
-            (Some(i), false) => (i + 1 < nav.len()).then_some(i + 1),
-            (None, true) => Some(nav.len() - 1),
-            (None, false) => None,
+        let next = if errors_only {
+            let bs = tab.blocks.lock().unwrap();
+            let next = blocks::failed_index(&nav, &bs, pos, dir < 0);
+            if next.is_none() && (dir < 0 || pos.is_none()) {
+                return;
+            }
+            next
+        } else {
+            match (pos, dir < 0) {
+                (Some(i), true) => Some(i.saturating_sub(1)),
+                (Some(i), false) => (i + 1 < nav.len()).then_some(i + 1),
+                (None, true) => Some(nav.len() - 1),
+                (None, false) => None,
+            }
         };
         match next {
             Some(i) => {
@@ -1829,6 +1912,7 @@ impl App {
             BlockPart::Output => range.output(&term),
             BlockPart::Command => range.command(&term),
             BlockPart::Whole => range.whole(&term),
+            BlockPart::Markdown => range.markdown(&term),
         };
         drop(term);
         if !text.is_empty() {
@@ -1838,10 +1922,28 @@ impl App {
         }
     }
 
+    fn command_palette(&self) -> Palette {
+        let st = self.st.as_ref().unwrap();
+        let tabs = st
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| Some((i + 1, g.focus, self.group_label(i)?)));
+        Palette::new(&self.keys, tabs)
+    }
+
     pub fn run_palette_item(&mut self, item: Item) -> bool {
         self.st().palette = None;
         self.st().window.request_redraw();
         match item {
+            Item::Tab(id) => {
+                let index = crate::palette::tab_index(&self.st().groups, id);
+                if let Some(i) = index {
+                    self.close_stats();
+                    self.select_group(i);
+                }
+                false
+            }
             Item::Action(a) => self.run_action(a),
             Item::Theme(t) => {
                 self.set_theme(t);
@@ -2203,7 +2305,8 @@ impl App {
                 if let Some(search) = st.search.as_mut().filter(|s| s.tab == tab.id) {
                     p.out.append(p.fg);
                     let area_w = pane.ws.num_cols as f32 * p.metrics().width;
-                    search.draw(&mut p, theme, pane.x, pane.y, area_w, st.scale);
+                    let area_h = pane.ws.num_lines as f32 * p.metrics().height;
+                    search.draw(&mut p, theme, pane.x, pane.y, [area_w, area_h], st.scale);
                 }
             }
             // Con varios paneles: líneas divisorias y los que no tienen el foco, algo atenuados.
@@ -2375,6 +2478,12 @@ fn tab_views(st: &State) -> Vec<ui::TabView> {
             let n = panes.len();
             Some(ui::TabView {
                 label: match &g.name {
+                    name if g.zoomed() => {
+                        format!(
+                            "Zoom · {}",
+                            name.as_deref().unwrap_or_else(|| focus.label())
+                        )
+                    }
                     Some(name) => name.clone(),
                     None if n > 1 => format!("{} (+{})", focus.label(), n - 1),
                     None => focus.label().to_string(),
@@ -2432,4 +2541,22 @@ fn make_clipboards(_window: &Window) -> (Box<dyn ClipboardProvider>, Box<dyn Cli
     let prim: Box<dyn ClipboardProvider> =
         Box::new(copypasta::nop_clipboard::NopClipboardContext::new().unwrap());
     (clip, prim)
+}
+
+#[test]
+fn panel_unico_y_zoom_sin_reservar_lista() {
+    use std::borrow::Cow;
+    let mut group = crate::panes::Group::new(1);
+    assert!(matches!(visible_ids(None), Cow::Borrowed([])));
+    assert!(matches!(
+        visible_ids(Some(&group.view())),
+        Cow::Borrowed([1])
+    ));
+    group.split(2, true);
+    assert_eq!(&*visible_ids(Some(&group.view())), &[1, 2]);
+    assert!(group.toggle_zoom());
+    assert!(matches!(
+        visible_ids(Some(&group.view())),
+        Cow::Borrowed([2])
+    ));
 }

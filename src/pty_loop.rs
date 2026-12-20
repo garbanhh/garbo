@@ -84,8 +84,54 @@ struct Batch {
     more: bool,
 }
 
+/// Detector por PTY del cambio a eventos de teclado de Windows (DECSET/DECRST 9001).
+/// Las lecturas no conservan límites de secuencia. Solo interesa el último cambio completo:
+/// hasta que llega la 'h' o la 'l' no cambia cómo se envían las teclas.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Win32InputScanner {
+    matched: usize,
+}
+
+#[cfg(any(windows, test))]
+impl Win32InputScanner {
+    fn scan(&mut self, mut bytes: &[u8]) -> Option<bool> {
+        const PREFIX: &[u8] = b"\x1b[?9001";
+        let mut last = None;
+        while !bytes.is_empty() {
+            if self.matched == 0 {
+                // Salta el texto ordinario, sin asignar memoria ni recorrerlo byte a byte.
+                let Some(i) = memchr::memchr(0x1b, bytes) else {
+                    break;
+                };
+                bytes = &bytes[i + 1..];
+                self.matched = 1;
+                continue;
+            }
+            let byte = bytes[0];
+            bytes = &bytes[1..];
+            if PREFIX.get(self.matched) == Some(&byte) {
+                self.matched += 1;
+                continue;
+            }
+            if self.matched == PREFIX.len() {
+                match byte {
+                    b'h' => last = Some(true),
+                    b'l' => last = Some(false),
+                    _ => {}
+                }
+            }
+            // Un ESC también puede comenzar la secuencia siguiente.
+            self.matched = usize::from(byte == 0x1b);
+        }
+        last
+    }
+}
+
 #[derive(Default)]
 struct State {
+    #[cfg(windows)]
+    win32_input: Win32InputScanner,
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<(Cow<'static, [u8]>, usize)>,
     parser: ansi::Processor,
@@ -153,12 +199,8 @@ impl<U: EventListener + Send + 'static> PtyLoop<U> {
     ) {
         // ConPTY pide al empezar las teclas como eventos de Windows (`win32-input-mode`).
         #[cfg(windows)]
-        if let Some(i) = memchr::memmem::find(bytes, b"\x1b[?9001") {
-            match bytes.get(i + 7) {
-                Some(b'h') => blocks.lock().unwrap().win32_input = true,
-                Some(b'l') => blocks.lock().unwrap().win32_input = false,
-                _ => {}
-            }
+        if let Some(enabled) = state.win32_input.scan(bytes) {
+            blocks.lock().unwrap().win32_input = enabled;
         }
         let mut marks = std::mem::take(&mut state.marks);
         marks.clear();
@@ -439,6 +481,35 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::test::TermSize;
 
+    #[test]
+    fn conpty_cambio_de_teclado_en_cualquier_corte() {
+        for (seq, expected) in [(b"\x1b[?9001h", true), (b"\x1b[?9001l", false)] {
+            for split in 0..=seq.len() {
+                let mut scanner = Win32InputScanner::default();
+                let first = scanner.scan(&seq[..split]);
+                assert_eq!(first, (split == seq.len()).then_some(expected));
+                assert_eq!(scanner.scan(&seq[split..]).or(first), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn conpty_aplica_el_ultimo_modo_completo_en_orden() {
+        let mut scanner = Win32InputScanner::default();
+        assert_eq!(
+            scanner.scan(b"texto\x1b[?9001h\x1b[?9001l\x1b["),
+            Some(false)
+        );
+        assert_eq!(scanner.scan(b""), None);
+        assert_eq!(scanner.scan(b"?9001h\x1b[?25l\x1b[?9001x"), Some(true));
+        assert_eq!(scanner.scan(b"\x1b[?90010h"), None);
+        assert_eq!(scanner.scan(b"\x1b[?90\x1b\x1b[?9001l"), Some(false));
+        for &b in b"\x1b[?9001" {
+            assert_eq!(scanner.scan(&[b]), None);
+        }
+        assert_eq!(scanner.scan(b"h"), Some(true));
+    }
+
     /// Avisa cuando el terminal contesta a la consulta de posición del cursor del final.
     #[cfg(unix)]
     #[derive(Clone)]
@@ -451,6 +522,138 @@ mod tests {
                 let _ = self.0.send(Instant::now());
             }
         }
+    }
+
+    /// Dos hijos reales sin ventana. Cada uno devuelve el PID y el tamaño que ve en su PTY.
+    /// La consulta de posición que cierra cada tanda avisa de que la rejilla ya la recibió.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zoom_y_separacion_con_dos_pty() {
+        use crate::panes::{detach_pane, Group};
+        use alacritty_terminal::event::WindowSize;
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Point};
+
+        struct Panel {
+            id: u64,
+            term: Arc<FairMutex<Term<Done>>>,
+            tx: PtySender,
+            ready: Receiver<Instant>,
+        }
+
+        impl Drop for Panel {
+            fn drop(&mut self) {
+                // También en caso de aserción fallida: el bucle suelta el PTY y su hijo.
+                self.tx.send(Msg::Shutdown);
+            }
+        }
+
+        let home = crate::temp_dir::TempDir::new_in(&std::env::temp_dir()).unwrap();
+        let size = |num_cols| WindowSize {
+            num_cols,
+            num_lines: 6,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let open = || {
+            let script = r#"stty -echo || exit 1
+printf '\033[6n'
+while IFS= read -r tag; do
+    printf '%s %s %s\n' "$$" "$tag" "$(stty size)"
+    printf '1\n2\n3\n4\n5\n6\n\033[6n'
+done"#;
+            let root = home.path().to_string_lossy().into_owned();
+            let opts = tty::Options {
+                shell: Some(tty::Shell::new(
+                    "/bin/sh".into(),
+                    vec!["-c".into(), script.into()],
+                )),
+                working_directory: Some(home.path().to_owned()),
+                drain_on_exit: false,
+                env: [
+                    ("HOME".into(), root.clone()),
+                    ("XDG_CONFIG_HOME".into(), root.clone()),
+                    ("XDG_DATA_HOME".into(), root),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("ENV".into(), String::new()),
+                    ("BASH_ENV".into(), String::new()),
+                ]
+                .into(),
+            };
+            let pty = tty::new(&opts, size(80), 0).unwrap();
+            let pid = crate::platform::child_pid(&pty);
+            let (done, ready) = mpsc::channel();
+            let proxy = Done(done);
+            let term = Arc::new(FairMutex::new(Term::new(
+                Default::default(),
+                &TermSize::new(80, 6),
+                proxy.clone(),
+            )));
+            let blocks = Arc::new(Mutex::new(BlockState::new(pid)));
+            let lp = PtyLoop::new(term.clone(), proxy, pty, blocks).unwrap();
+            let panel = Panel {
+                id: u64::from(pid),
+                term,
+                tx: lp.sender(),
+                ready,
+            };
+            lp.spawn();
+            panel
+                .ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("arranque del PTY");
+            panel
+        };
+        let panels = [open(), open()];
+        let [a, b] = &panels;
+        assert_ne!(a.id, b.id);
+        let mut groups = vec![Group::new(a.id)];
+        groups[0].split(b.id, true);
+        let resize = |groups: &[Group]| {
+            for group in groups {
+                for (id, rect) in group.view().rects([0., 0., 1610., 120.], 10.) {
+                    let p = panels.iter().find(|p| p.id == id).unwrap();
+                    let cols = (rect[2] / 10.) as u16;
+                    p.tx.send(Msg::Resize(size(cols)));
+                    p.term.lock().resize(TermSize::new(usize::from(cols), 6));
+                }
+            }
+        };
+        let probe = |p: &Panel, tag: &str, cols: usize| {
+            p.tx.send(Msg::Input(format!("{tag}\n").into_bytes().into()));
+            p.ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("respuesta del PTY");
+            let term = p.term.lock();
+            assert_eq!(term.columns(), cols);
+            let text = term.bounds_to_string(
+                Point::new(term.topmost_line(), Column(0)),
+                Point::new(term.bottommost_line(), term.last_column()),
+            );
+            assert!(text.contains(&format!("{} {tag} 6 {cols}", p.id)), "{text}");
+            text
+        };
+        resize(&groups);
+        probe(a, "izquierda", 80);
+        probe(b, "derecha", 80);
+        assert!(groups[0].toggle_zoom());
+        resize(&groups);
+        assert_eq!(groups[0].view().leaves(), [b.id]);
+        probe(b, "ampliado", 161);
+        probe(a, "oculto", 80);
+        assert!(groups[0].toggle_zoom());
+        resize(&groups);
+        assert_eq!(groups[0].focus, b.id);
+        assert!(probe(b, "restaurado", 80).contains("ampliado"));
+        let next = detach_pane(&mut groups, 0).unwrap();
+        assert_eq!((groups[0].focus, groups[next].focus), (a.id, b.id));
+        resize(&groups);
+        let left = probe(a, "origen", 161);
+        let right = probe(b, "separado", 161);
+        assert!(left.contains("izquierda") && left.contains("oculto") && !left.contains("derecha"));
+        assert!(
+            right.contains("derecha") && right.contains("restaurado") && !right.contains("oculto")
+        );
     }
 
     #[cfg(unix)]

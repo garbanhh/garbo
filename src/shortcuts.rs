@@ -1,7 +1,7 @@
 //! Lista de atajos para consultarlos en Ajustes → Atajos: los configurables, con las teclas que
 //! tiene el usuario, y los fijos (línea de órdenes, cada vista y ratón) de este sistema.
 
-use crate::keybindings::{key_label, Action};
+use crate::keybindings::{key_label, Action, Keybindings};
 use std::collections::HashMap;
 
 /// Grupos de los atajos configurables, en el orden en que se enseñan.
@@ -17,12 +17,14 @@ const GROUPS: [&str; 5] = [
 fn group(a: Action) -> usize {
     use Action::*;
     match a {
-        NewTab | CloseTab | NextTab | PrevTab | MoveTabLeft | MoveTabRight | GotoTab(_)
-        | RenameTab => 0,
-        SplitRight | SplitDown | FocusLeft | FocusRight | FocusUp | FocusDown => 1,
+        NewTab | CloseTab | NextTab | PrevTab | LastTab | MoveTabLeft | MoveTabRight
+        | GotoTab(_) | RenameTab => 0,
+        SplitRight | SplitDown | TogglePaneZoom | DetachPane | FocusLeft | FocusRight | FocusUp
+        | FocusDown => 1,
         CommandPalette | Settings | Appearance | ToggleAgents | TogglePorts | ToggleChanges
         | AgentStats | Search => 2,
-        Copy | Paste | PrevBlock | NextBlock | CopyBlockOutput | CopyBlockCommand | CopyBlock
+        Copy | SelectAll | SelectVisible | Paste | PrevBlock | NextBlock | PrevFailedBlock
+        | NextFailedBlock | CopyBlockOutput | CopyBlockCommand | CopyBlock | CopyBlockMarkdown
         | ScrollPageUp | ScrollPageDown | ScrollTop | ScrollBottom | ClearScrollback => 3,
         FontBigger | FontSmaller | FontReset | NextTheme | ReloadConfig => 4,
     }
@@ -55,6 +57,28 @@ const FIXED: [(&str, &[Fixed]); 3] = [
                 &["Intro", "Shift+Intro"],
                 None,
             ),
+            (
+                "Búsqueda: expresión regular / solo el bloque",
+                &["Alt+R", "Alt+B"],
+                None,
+            ),
+            ("Paleta: buscar pestaña", &["@"], None),
+            (
+                "Paleta: primer / último resultado",
+                &["Inicio", "Fin"],
+                None,
+            ),
+            (
+                "Paleta: anterior / siguiente página",
+                &["RePág", "AvPág"],
+                None,
+            ),
+            ("Paleta: borrar una palabra", &["Ctrl+Retroceso"], None),
+            (
+                "Aspecto: deshacer / rehacer",
+                &["Ctrl+Z", "Ctrl+Shift+Z"],
+                None,
+            ),
             ("Estadísticas: periodo", &["←", "→", "1 … 4"], None),
             ("Estadísticas: agente", &["Tab"], None),
             ("Ajustes y aspecto: categoría", &["Tab", "Shift+Tab"], None),
@@ -84,17 +108,6 @@ const FIXED: [(&str, &[Fixed]); 3] = [
         ],
     ),
 ];
-
-/// Teclas de una acción: las de la configuración o las de fábrica; `none` = ninguna.
-fn keys_of(spec: &str) -> Vec<String> {
-    if spec.trim().eq_ignore_ascii_case("none") {
-        return Vec::new();
-    }
-    spec.split(',')
-        .filter(|c| !c.trim().is_empty())
-        .map(key_label)
-        .collect()
-}
 
 /// "Ir a una pestaña": un solo rango (`Alt+1 … Alt+9`) si las nueve siguen el mismo patrón;
 /// si no, una fila por pestaña.
@@ -149,8 +162,11 @@ pub fn sections(user: &HashMap<String, String>) -> Vec<Section> {
         })
         .collect();
     let mut goto = Vec::new();
+    let kb = Keybindings::new(user);
     for (action, name, desc, default) in Action::all() {
-        let keys = keys_of(user.get(name).map_or(default, String::as_str));
+        // Las de la configuración o las de fábrica, sin las que se quedó otra acción.
+        let spec = user.get(name).map_or(default, String::as_str);
+        let keys: Vec<_> = kb.active(action, spec).map(key_label).collect();
         if matches!(action, Action::GotoTab(_)) {
             goto.push(keys);
             continue;
@@ -251,6 +267,15 @@ mod tests {
             ["Ctrl+N", "Ctrl+Shift+T"]
         );
         assert!(find(&secs, "Ajustes").keys.is_empty());
+        // Una combinación de fábrica que el usuario dio a otra acción sale solo en esa.
+        let secs = sections(&user(&[("split_right", "ctrl+shift+enter")]));
+        assert_eq!(
+            find(&secs, "Dividir: panel a la derecha").keys,
+            ["Ctrl+Shift+Intro"]
+        );
+        assert!(find(&secs, "Ampliar o restaurar panel (zoom)")
+            .keys
+            .is_empty());
     }
 
     #[test]

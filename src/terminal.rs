@@ -74,6 +74,8 @@ impl Dimensions for TermSize {
 
 pub struct Tab {
     pub id: u64,
+    /// Fracción de línea del touchpad, independiente para cada panel.
+    pub scroll_accum: f32,
     /// Tamaño actual (filas y columnas de su panel).
     pub ws: WindowSize,
     pub term: Arc<FairMutex<Term<Listener>>>,
@@ -254,6 +256,7 @@ impl Tab {
 
         Ok(Self {
             id,
+            scroll_accum: 0.0,
             ws,
             term,
             blocks,
@@ -387,6 +390,23 @@ impl Tab {
         Some((input, comp))
     }
 
+    /// Sin geometría se marca todo el búfer activo. Con ella se usan las
+    /// mismas filas visibles que al dibujar, incluidos los huecos del prompt.
+    pub fn select_text(
+        &mut self,
+        visible: Option<(&crate::app::PaneGeo, f32, crate::style::Gaps)>,
+    ) {
+        let mut term = self.term.lock();
+        let range = visible.map(|(pane, ch, gaps)| {
+            let bs = self.blocks.lock().unwrap();
+            let rows = pane.rows(&term, &bs, ch, gaps);
+            let bottom = rows.row_at((pane.room() - 0.5).max(0.0), ch, term.screen_lines());
+            (rows.first, bottom)
+        });
+        self.selected_block = None;
+        select_rows(&mut term, range);
+    }
+
     pub fn resize(&mut self, ws: WindowSize) {
         self.ws = ws;
         self.sender.send(Msg::Resize(ws));
@@ -399,20 +419,20 @@ impl Tab {
 
     /// Actualiza sesión (agente y estado) y directorio. Devuelve `true` si cambió algo visible.
     pub fn refresh_session(&mut self, viewing: bool, now: std::time::Instant) -> bool {
-        let (report, running) = {
-            let bs = self.blocks.lock().unwrap();
-            (
-                bs.program.summary(),
-                bs.running_command().map(str::to_owned),
-            )
-        };
         let mut changed = self.session.refresh(
             Some(&self.probe),
             self.last_output,
             viewing,
             now,
-            report,
-            running.as_deref(),
+            |command| {
+                let bs = self.blocks.lock().unwrap();
+                let running = if command {
+                    bs.running_command().map(str::to_owned)
+                } else {
+                    None
+                };
+                (bs.program.summary(), running)
+            },
         );
         if changed {
             self.blocks.lock().unwrap().remote = self.session.remote;
@@ -528,6 +548,36 @@ fn is_echo(last_input: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(last_input) <= ECHO_WINDOW
 }
 
+/// Marca texto sin copiarlo, desplazar el terminal ni materializar el historial.
+/// La selección simple conserva las líneas partidas al copiar; la de líneas
+/// completas podría incluir texto que cae fuera de la vista.
+fn select_rows<T>(term: &mut Term<T>, visible: Option<(usize, usize)>) {
+    use alacritty_terminal::index::{Column, Line, Point, Side};
+    use alacritty_terminal::selection::{Selection, SelectionType};
+
+    let (first, mut last) = match visible {
+        Some((top, bottom)) => {
+            let offset = term.grid().display_offset() as i32;
+            (Line(top as i32 - offset), Line(bottom as i32 - offset))
+        }
+        None => (term.topmost_line(), term.bottommost_line()),
+    };
+    // Omite las filas vacías del final de la pantalla, sin recorrer el historial.
+    let limit = first.max(last - (term.screen_lines() as i32 - 1));
+    while last >= limit && term.grid()[last].is_clear() {
+        last -= 1;
+    }
+    term.selection = (first <= last).then(|| {
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(first, Column(0)),
+            Side::Left,
+        );
+        sel.update(Point::new(last, term.last_column()), Side::Right);
+        sel
+    });
+}
+
 /// Lo escrito en el prompt para un terminal ya bloqueado (`start` = inicio de la entrada). Nada
 /// con la pantalla alternativa (vim, less…) ni con el historial desplazado.
 pub fn input_for<T>(term: &Term<T>, start: Option<(i64, usize)>) -> Option<String> {
@@ -569,6 +619,67 @@ pub fn short_dir(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(text: &str) -> Term<alacritty_terminal::event::VoidListener> {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::vte::ansi::Processor;
+        let mut term = Term::new(
+            TermConfig::default(),
+            &TermSize {
+                columns: 12,
+                lines: 3,
+            },
+            VoidListener,
+        );
+        let mut p: Processor = Processor::new();
+        p.advance(&mut term, text.replace('\n', "\r\n").as_bytes());
+        term
+    }
+
+    #[test]
+    fn seleccion_de_historial_y_vista_desplazada() {
+        use alacritty_terminal::grid::Scroll;
+        let text = "uno\ndos\ntres\ncuatro\ncinco";
+        let mut t = sample(text);
+        t.scroll_display(Scroll::Delta(1));
+        select_rows(&mut t, Some((0, 2)));
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("dos\ntres\ncuatro")
+        );
+        // Un hueco de bloque puede ocultar la fila superior.
+        select_rows(&mut t, Some((1, 2)));
+        assert_eq!(t.selection_to_string().as_deref(), Some("tres\ncuatro"));
+        select_rows(&mut t, None);
+        assert_eq!(t.selection_to_string().as_deref(), Some(text));
+        assert_eq!(t.grid().display_offset(), 1);
+    }
+
+    #[test]
+    fn seleccion_conserva_unicode_y_lineas_vacias_interiores() {
+        let mut t = sample("cafe\u{301} 界\n\nfin");
+        select_rows(&mut t, None);
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("cafe\u{301} 界\n\nfin")
+        );
+        let mut t = sample("abcdefghijklmnop");
+        select_rows(&mut t, None);
+        assert_eq!(t.selection_to_string().as_deref(), Some("abcdefghijklmnop"));
+        let mut t = sample("");
+        select_rows(&mut t, None);
+        assert!(t.selection.is_none());
+    }
+
+    #[test]
+    fn seleccion_solo_del_buffer_alternativo() {
+        let mut t = sample("uno\ndos\ntres\ncuatro\x1b[?1049h\x1b[Hvisor");
+        assert!(t
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN));
+        select_rows(&mut t, None);
+        assert_eq!(t.selection_to_string().as_deref(), Some("visor"));
+    }
 
     #[test]
     fn escribir_no_cuenta_como_trabajo() {

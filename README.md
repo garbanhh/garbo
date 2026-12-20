@@ -60,8 +60,8 @@
   poner abajo o a un lado y, con un agente, muestran lo que le pediste
   ("Claude · Arregla el menú").
 - **A tu gusto.** Temas, fuentes, atajos y un panel de ajustes que aplica cada cambio al momento y
-  lo guarda en `config.toml`. 19 temas con forma propia y un editor de aspecto con la terminal en
-  vivo al lado y un dibujo de cómo queda cada opción. En Linux, la interfaz *Flotante*: el
+  lo guarda en `config.toml`. 21 temas con forma propia y un editor de aspecto con la terminal en
+  vivo al lado y un dibujo de cómo queda cada opción. Interfaz *Flotante*: el
   terminal y los paneles como tarjetas que flotan sobre el fondo de la ventana.
 - **Enlaces y rutas con Ctrl+clic.** Abre URL y lleva los errores de compilación
   (`src/main.rs:42:5`) a tu editor, en esa línea.
@@ -124,10 +124,12 @@ de las versiones nuevas y abre su página para descargarlas.
 | `Ctrl+Tab`, `Ctrl+AvPág` / `Ctrl+Shift+Tab`, `Ctrl+RePág` | Pestaña siguiente / anterior |
 | `Ctrl+Shift+RePág` / `Ctrl+Shift+AvPág` | Mover la pestaña |
 | `Alt+1` … `Alt+9` | Ir a una pestaña (`Alt+9`: la última) |
-| `Ctrl+Shift+P` | Paleta de comandos |
+| Acción de paleta | Volver a la última pestaña usada (atajo configurable: `last_tab`) |
+| `Ctrl+Shift+P` | Paleta de comandos (escribe `@` para encontrar pestañas abiertas) |
 | `Ctrl+,` | Ajustes |
 | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` | Dividir: panel a la derecha / debajo |
 | `Alt+←` `→` `↑` `↓` | Cambiar de panel (si la pestaña está dividida) |
+| `Ctrl+Shift+Intro` | Ampliar el panel activo o volver al reparto anterior |
 | `Ctrl+Shift+A` / `Ctrl+Shift+E` | Panel de agentes / de puertos |
 | `Ctrl+Shift+S` | Estadísticas de los agentes |
 | `Ctrl+Shift+G` | Cambios de git |
@@ -146,6 +148,9 @@ de las versiones nuevas y abre su página para descargarlas.
 
 **Texto, bloques e historial**
 
+La paleta permite seleccionar todo el historial del panel o solo la pantalla visible.
+No copia el texto al seleccionar ni cambia `Ctrl+A`; para copiar, usa `Ctrl+Shift+C`.
+
 | Atajo | Acción |
 |---|---|
 | `Ctrl+Shift+F` | Buscar en el historial (con un bloque seleccionado, solo en él) |
@@ -159,7 +164,8 @@ de las versiones nuevas y abre su página para descargarlas.
 | `Ctrl+Shift+R` | Recargar la configuración |
 
 Todos los atajos de Garbo se cambian en la sección `[keybindings]` de la configuración. Ajustes →
-Atajos los enseña todos, con los que tengas configurados y los de tu sistema.
+Atajos los enseña todos, con los que tengas configurados y los de tu sistema. Si das a una acción una
+combinación que Garbo usa para otra, gana la tuya.
 
 ### Ratón
 
@@ -232,7 +238,9 @@ de Garbo las líneas añadidas con `Shift+Intro` empiezan también en la primera
 nuevo empieza en la misma carpeta. Un clic o `Alt`+flecha cambian de panel, las líneas que los
 separan se arrastran para repartir el espacio y `Ctrl+Shift+W` (o `exit`) cierra el panel. La
 pestaña muestra cuántos paneles tiene ("(+2)") y avisa del más urgente: si un agente te necesita
-en cualquiera de ellos, lo verás en la barra.
+en cualquiera de ellos, lo verás en la barra. La rueda desplaza el panel bajo el puntero sin cambiar
+el foco del teclado. En la paleta, «Mover panel a una pestaña nueva» separa el panel activo
+sin cerrar su terminal ni volver a ejecutar comandos.
 
 ### Buscar
 
@@ -241,7 +249,9 @@ distinguir mayúsculas salvo que escribas alguna, y resalta todas las coincidenc
 destaca en amarillo y el contador dice cuál es ("3/17"). `Intro` o `↑` van a la anterior,
 `Shift+Intro` o `↓` a la siguiente y `Esc` cierra. Si hay un bloque seleccionado, busca solo
 dentro de él (la etiqueta *Bloque* quita o pone el límite): útil para revisar un registro largo o
-los errores de una compilación.
+los errores de una compilación. El botón `.*` o `Alt+R` activa las expresiones regulares
+(`^` y `$` son el principio y el final de cada línea);
+`Alt+B` cambia el ámbito si hay un bloque seleccionado.
 
 ### Bloques de comandos
 
@@ -256,7 +266,8 @@ para usar el prompt propio del shell.
 
 Un bloque se selecciona con `Ctrl+Shift+↑` / `Ctrl+Shift+↓` o con un clic en el margen izquierdo.
 Con un bloque seleccionado, `Ctrl+Shift+C` copia el bloque completo y `Ctrl+Shift+O` su salida; la
-paleta de comandos permite además copiar solo el comando.
+paleta de comandos permite además copiar solo el comando o copiar el bloque como Markdown, con
+el comando y la salida separados y sin el prompt. La acción copia texto; no ejecuta ni envía nada.
 
 La integración funciona con bash, zsh y fish sin tocar su configuración. Garbo inicia bash con
 `--rcfile` apuntando a [`shell/garbo.bash`](shell/garbo.bash), que carga `~/.bashrc`; zsh, con un
@@ -399,7 +410,8 @@ etiqueta y el resultado en una píldora (*Etiquetas*). La de siempre sigue dispo
 
 *Ajustes → Tema → Aspecto*, o "Editar el aspecto" en la paleta de comandos, abre un panel a la
 derecha con la terminal en vivo al lado. El panel tiene cuatro secciones:
-- **Temas**: los 19 temas, con la opción de conservar tus cambios al cambiar de tema.
+- **Temas**: los 21 temas, con la opción de conservar tus cambios al cambiar de tema.
+  Farol (oscuro) y Marfil (claro) ofrecen alto contraste con opacidad al 100 %.
 - **Pestañas**: forma, posición, ancho, nombre y la animación mientras trabaja un agente.
 - **Terminal**: etiqueta de la carpeta del prompt; espacio a cada lado de la línea que separa los
   bloques, bajo la ruta y antes de la salida de cada comando; marcas de los bloques y cursor.
@@ -424,6 +436,20 @@ El archivo es `~/.config/garbo/config.toml` (en Windows, `%APPDATA%\garbo\config
 las opciones están explicadas en [`config.example.toml`](config.example.toml). Por defecto Garbo
 usa los valores de GNOME Terminal (Adwaita Mono 11; en Windows, Adwaita Mono 10, que va incluida
 en `garbo.exe`), el tema `garbo-black` y la misma fuente en la interfaz (`ui_family` la cambia).
+
+Para comprobar el archivo sin abrir una ventana ni lanzar el shell:
+
+```bash
+garbo --check-config
+garbo --check-config ./config.example.toml
+```
+
+El comprobador lee el archivo indicado (o la ruta de `garbo --print-config-path`) y comprueba su
+sintaxis TOML y el tipo de las opciones conocidas. No modifica nada ni comprueba si están
+instaladas las fuentes o el shell. Un archivo válido devuelve 0; uno ausente, ilegible o
+inválido devuelve 1. Al iniciar Garbo el archivo sigue siendo opcional. Con la aplicación ya
+abierta, `Ctrl+Shift+R` conserva la última configuración válida si el nuevo archivo no se puede
+leer o interpretar. Se puede corregir y volver a recargar sin reiniciar la sesión.
 
 ## Actualizaciones
 

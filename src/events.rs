@@ -1,6 +1,6 @@
 //! Bucle de eventos: winit -> acciones / PTY. Sin polling: la app duerme hasta que pasa algo.
 
-use crate::app::App;
+use crate::app::{App, PaneGeo};
 use crate::blocks;
 use crate::input::{self, MouseButtonCode};
 use crate::terminal::UserEvent;
@@ -21,6 +21,21 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+
+/// Los huecos entre paneles y la interfaz no pertenecen a ningún terminal.
+fn pane_at(panes: &[PaneGeo], x: f32, y: f32) -> Option<&PaneGeo> {
+    panes.iter().find(|p| {
+        let [px, py, pw, ph] = p.rect;
+        x >= px && x < px + pw && y >= py && y < py + ph
+    })
+}
+
+fn wheel_steps(accum: &mut f32, lines: f32) -> i32 {
+    *accum += lines;
+    let n = accum.trunc() as i32;
+    *accum -= n as f32;
+    n
+}
 
 /// Línea divisoria de paneles bajo el ratón (con unos píxeles de margen para atinar).
 fn divider_at(
@@ -58,7 +73,7 @@ const BLINK: Duration = Duration::from_millis(530);
 fn pane_is_visible(groups: &[crate::panes::Group], active_group: usize, id: u64) -> bool {
     groups
         .get(active_group)
-        .is_some_and(|group| group.layout.contains(id))
+        .is_some_and(|group| group.view().contains(id))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -154,8 +169,8 @@ impl ApplicationHandler<UserEvent> for App {
             let blink = self.cfg.terminal.cursor_blink;
             if let Some(st) = self.st.as_mut() {
                 let now = Instant::now();
-                // Con las estadísticas abiertas no se ve ningún cursor.
-                if blink && st.stats.is_none() && now >= st.next_blink {
+                // Otro temporizador puede despertar la ventana sin foco: el cursor es fijo.
+                if blink && st.focused && st.stats.is_none() && now >= st.next_blink {
                     st.cursor_on = !st.cursor_on;
                     st.next_blink = now + BLINK;
                     st.window.request_redraw();
@@ -191,8 +206,25 @@ impl ApplicationHandler<UserEvent> for App {
             .filter(|st| blink && st.focused && st.stats.is_none())
             .map(|st| st.next_blink);
         let trim_at = self.st.as_ref().and_then(|st| st.trim_at);
+        // El reflujo invalida la búsqueda. Un único despertar después del último cambio,
+        // incluso sin cursor intermitente. Solo se bloquea el panel buscado al vencer.
+        let search_at = self.st.as_mut().and_then(|st| {
+            let search = st.search.as_mut()?;
+            let at = search.deadline()?;
+            if Instant::now() < at {
+                return Some(at);
+            }
+            let tab = st.tabs.iter().find(|t| t.id == search.tab)?;
+            search.reindex(&tab.term.lock());
+            st.window.request_redraw();
+            None
+        });
         // Sin animaciones, parpadeo ni avisos pendientes, la app duerme hasta el siguiente evento.
-        match [blink_at, tick, trim_at].into_iter().flatten().min() {
+        match [blink_at, tick, trim_at, search_at]
+            .into_iter()
+            .flatten()
+            .min()
+        {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
@@ -432,6 +464,14 @@ impl ApplicationHandler<UserEvent> for App {
             // Minimizada no se dibuja nada: lo que no se usa se devuelve al sistema (Windows).
             WindowEvent::Occluded(true) => self.schedule_trim(std::time::Duration::ZERO),
             WindowEvent::Focused(f) => {
+                // Si la ventana pierde el foco, puede no recibir la suelta del botón.
+                if let Some(st) = self.st.as_mut().filter(|_| !f) {
+                    if let Some(look) = &mut st.look {
+                        if look.finish_drag(&self.cfg) == Some(crate::look::Drag::Divider) {
+                            st.look_ratio = look.ratio;
+                        }
+                    }
+                }
                 let st = self.st();
                 st.focused = f;
                 // Al volver a Garbo, los cambios de git se leen enseguida (quizá se editó fuera).
@@ -533,6 +573,17 @@ impl App {
                     self.close_look();
                     return false;
                 }
+                Key::Character(c)
+                    if mods == ModifiersState::CONTROL && c.eq_ignore_ascii_case("z") =>
+                {
+                    Some(Nav::Undo)
+                }
+                Key::Character(c)
+                    if mods == (ModifiersState::CONTROL | ModifiersState::SHIFT)
+                        && c.eq_ignore_ascii_case("z") =>
+                {
+                    Some(Nav::Redo)
+                }
                 Key::Named(NamedKey::ArrowUp) => Some(Nav::Up),
                 Key::Named(NamedKey::ArrowDown) => Some(Nav::Down),
                 Key::Named(NamedKey::ArrowLeft) => Some(Nav::Left),
@@ -603,12 +654,7 @@ impl App {
                         return self.run_palette_item(item);
                     }
                 }
-                Key::Named(NamedKey::ArrowUp) => pal.move_sel(-1),
-                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => pal.move_sel(1),
-                Key::Named(NamedKey::Backspace) => {
-                    pal.query.pop();
-                    pal.refilter();
-                }
+                Key::Named(key) if pal.handle_key(*key, mods) => {}
                 _ => {
                     if let Some(t) = ev
                         .text
@@ -651,8 +697,13 @@ impl App {
             return false;
         }
         if let Some(action) = self.keys.lookup(&ev.logical_key, mods) {
-            use crate::keybindings::Action::{FocusDown, FocusLeft, FocusRight, FocusUp};
-            let pane_nav = matches!(action, FocusLeft | FocusRight | FocusUp | FocusDown);
+            use crate::keybindings::Action::{
+                DetachPane, FocusDown, FocusLeft, FocusRight, FocusUp, TogglePaneZoom,
+            };
+            let pane_nav = matches!(
+                action,
+                FocusLeft | FocusRight | FocusUp | FocusDown | TogglePaneZoom | DetachPane
+            );
             if !pane_nav || self.has_splits() {
                 return self.run_action(action);
             }
@@ -809,6 +860,12 @@ impl App {
             !mods.control_key() && !mods.alt_key() && t.chars().all(|c| !c.is_control())
         });
         match &ev.logical_key {
+            Key::Character(c) if mods == ModifiersState::ALT && c.eq_ignore_ascii_case("b") => {
+                search.toggle_block(&mut tab.term.lock());
+            }
+            Key::Character(c) if mods == ModifiersState::ALT && c.eq_ignore_ascii_case("r") => {
+                search.toggle_regex(&mut tab.term.lock());
+            }
             Key::Named(NamedKey::Enter) => search.step(&mut tab.term.lock(), !mods.shift_key()),
             Key::Named(NamedKey::ArrowUp) => search.step(&mut tab.term.lock(), true),
             Key::Named(NamedKey::ArrowDown) => search.step(&mut tab.term.lock(), false),
@@ -910,12 +967,11 @@ impl App {
         self.st().window.request_redraw();
     }
 
-    /// Dónde se dibuja cada fila del terminal con el foco (ver `view::Rows`).
-    fn active_rows(&self, geo: &crate::app::Geometry) -> crate::view::Rows {
+    /// Dónde se dibuja cada fila de este terminal (ver `view::Rows`).
+    fn pane_rows(&self, pane: &PaneGeo) -> crate::view::Rows {
         let st = self.st.as_ref().unwrap();
         let gaps = self.theme.style.gaps(st.scale);
-        let pane = geo.panes.iter().find(|p| p.idx == st.active);
-        let (Some(pane), Some(tab), true) = (pane, st.tabs.get(st.active), gaps.any()) else {
+        let (Some(tab), true) = (st.tabs.get(pane.idx), gaps.any()) else {
             return crate::view::Rows::default();
         };
         let term = tab.term.lock();
@@ -926,17 +982,48 @@ impl App {
     /// Pixel -> celda del viewport (columna, fila, lado).
     fn cell_at(&self, x: f32, y: f32) -> (usize, usize, Side) {
         let geo = self.geometry();
+        self.active_cell(&geo, x, y)
+    }
+
+    fn active_cell(&self, geo: &crate::app::Geometry, x: f32, y: f32) -> (usize, usize, Side) {
+        let active = self.st.as_ref().unwrap().active;
+        geo.panes
+            .iter()
+            .find(|pane| pane.idx == active)
+            .map_or((0, 0, Side::Left), |pane| self.pane_cell(pane, x, y))
+    }
+
+    fn pane_cell(&self, pane: &PaneGeo, x: f32, y: f32) -> (usize, usize, Side) {
         let m = self.st.as_ref().unwrap().glyphs.fonts.metrics;
-        let fx = ((x - geo.x) / m.width).max(0.0);
-        let col = (fx as usize).min(geo.ws.num_cols as usize - 1);
-        let lines = geo.ws.num_lines as usize;
-        let row = self.active_rows(&geo).row_at(y - geo.y, m.height, lines);
+        let fx = ((x - pane.x) / m.width).max(0.0);
+        let col = (fx as usize).min(pane.ws.num_cols as usize - 1);
+        let lines = pane.ws.num_lines as usize;
+        let row = self.pane_rows(pane).row_at(y - pane.y, m.height, lines);
         let side = if fx.fract() < 0.5 {
             Side::Left
         } else {
             Side::Right
         };
         (col, row, side)
+    }
+
+    fn palette_pointer(
+        &self,
+        geo: &crate::app::Geometry,
+        pos: (f32, f32),
+    ) -> Option<crate::palette::PointerHit> {
+        let st = self.st.as_ref()?;
+        let pal = st.palette.as_ref()?;
+        let (w, h) = st.renderer.size();
+        let top = geo.tab_bar.as_ref().map_or(0.0, |t| t.height);
+        let floating = self.theme.style.interface == crate::style::Interface::Floating;
+        Some(crate::ui::palette_hit(
+            pal,
+            [w, h, top],
+            st.scale,
+            floating,
+            pos,
+        ))
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -997,6 +1084,23 @@ impl App {
             }
             self.apply_setting(change);
             return;
+        }
+        if self.st().settings.is_none() {
+            if let Some(hit) = self.palette_pointer(&geo, (x, y)) {
+                let st = self.st();
+                st.mouse = (x, y);
+                let icon = if matches!(hit, crate::palette::PointerHit::Row(_)) {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+                if icon != st.cursor_icon {
+                    st.cursor_icon = icon;
+                    st.window.set_cursor(icon);
+                }
+                // Ni arrastrar ni mover el puntero sobre la paleta va al PTY.
+                return;
+            }
         }
         if self.st().stats.is_some() && self.st().settings.is_none() {
             self.st().mouse = (x, y);
@@ -1138,7 +1242,7 @@ impl App {
                     b if b & 1 != 0 => MouseButtonCode::Left,
                     b if b & 2 != 0 => MouseButtonCode::Middle,
                     b if b & 4 != 0 => MouseButtonCode::Right,
-                    _ => MouseButtonCode::Left, // sin botón: código 3+32 en la práctica
+                    _ => MouseButtonCode::NoButton,
                 };
                 if let Some(b) = input::mouse_report(btn, true, true, col, row, st.mods, mode) {
                     drop(term);
@@ -1185,7 +1289,7 @@ impl App {
             let st = self.st.as_mut().unwrap();
             let look = st.look.as_mut().unwrap();
             if !pressed && look.dragging.is_some() {
-                if look.dragging.take() == Some(Drag::Divider) {
+                if look.finish_drag(&self.cfg) == Some(Drag::Divider) {
                     st.look_ratio = look.ratio;
                 }
                 st.window.request_redraw();
@@ -1258,6 +1362,7 @@ impl App {
                     set.selected = i;
                     set.adjust(i, 0, &mut self.cfg)
                 }
+                Hit::Interface(i, v) => set.pick_interface(i, v, &mut self.cfg),
                 Hit::Theme(i) => set.pick_theme(i, &mut self.cfg),
                 Hit::Category(c) => {
                     set.set_cat(c);
@@ -1269,11 +1374,25 @@ impl App {
             return self.apply_setting(change);
         }
 
-        // Paleta abierta: un clic fuera la cierra.
-        if self.st().palette.is_some() {
-            if pressed {
-                self.st().palette = None;
-                self.st().window.request_redraw();
+        // La fila bajo el ratón, no la última seleccionada con el teclado.
+        if let Some(hit) = self.palette_pointer(&geo, (x, y)) {
+            if button == MouseButton::Left {
+                use crate::palette::PointerHit::*;
+                let st = self.st();
+                let pal = st.palette.as_mut().unwrap();
+                match pal.click(hit, pressed) {
+                    Some(Row(i)) => {
+                        if let Some(e) = pal.entry(i) {
+                            let item = e.item.clone();
+                            return self.run_palette_item(item);
+                        }
+                    }
+                    Some(Outside) => {
+                        st.palette = None;
+                        st.window.request_redraw();
+                    }
+                    _ => {}
+                }
             }
             return false;
         }
@@ -1303,12 +1422,10 @@ impl App {
                 {
                     let mut term = tab.term.lock();
                     match hit {
+                        Hit::Regex => search.toggle_regex(&mut term),
                         Hit::Prev => search.step(&mut term, true),
                         Hit::Next => search.step(&mut term, false),
-                        Hit::Block => {
-                            search.block_only = !search.block_only;
-                            search.update(&mut term);
-                        }
+                        Hit::Block => search.toggle_block(&mut term),
                         _ => {}
                     }
                 }
@@ -1463,10 +1580,7 @@ impl App {
                 return false;
             }
         }
-        let geo = match geo.panes.iter().find(|p| {
-            let [px, py, pw, ph] = p.rect;
-            x >= px && x < px + pw && y >= py && y < py + ph
-        }) {
+        let geo = match pane_at(&geo.panes, x, y) {
             Some(p) if pressed && p.idx != self.st().active => {
                 self.select_tab(p.idx);
                 self.geometry()
@@ -1482,9 +1596,7 @@ impl App {
             && y >= geo.y
             && self.blocks_active()
         {
-            let ch = self.st().glyphs.fonts.metrics.height;
-            let lines = geo.ws.num_lines as usize;
-            let row = self.active_rows(&geo).row_at(y - geo.y, ch, lines) as i32;
+            let row = self.active_cell(&geo, x, y).1 as i32;
             let st = self.st();
             if let Some(tab) = st.tabs.get_mut(st.active) {
                 let term = tab.term.lock();
@@ -1694,7 +1806,8 @@ impl App {
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         let mult = self.cfg.terminal.scroll_multiplier;
-        let top = self.geometry().tab_bar.as_ref().map_or(0.0, |t| t.height);
+        let geo = self.geometry();
+        let top = geo.tab_bar.as_ref().map_or(0.0, |t| t.height);
         let st = self.st();
         // Sobre una pestaña cuyo nombre no cabe, la rueda lo desplaza (hacia abajo, avanza).
         if tab_under(st.hover).is_some() {
@@ -1798,20 +1911,23 @@ impl App {
             st.window.request_redraw();
             return;
         }
-        st.scroll_accum += lines;
-        let n = st.scroll_accum.trunc() as i32;
+        // La rueda sigue al puntero, sin cambiar el destino del teclado.
+        let (x, y) = st.mouse;
+        let Some(pane) = pane_at(&geo.panes, x, y) else {
+            return;
+        };
+        let Some(tab) = st.tabs.get_mut(pane.idx) else {
+            return;
+        };
+        let n = wheel_steps(&mut tab.scroll_accum, lines);
         if n == 0 {
             return;
         }
-        st.scroll_accum -= n as f32;
-        let (x, y) = st.mouse;
-        let (col, row, _) = self.cell_at(x, y);
-        let st = self.st();
-        let Some(tab) = st.tabs.get(st.active) else {
-            return;
-        };
         let mode = *tab.term.lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !st.mods.shift_key() {
+            let (col, row, _) = self.pane_cell(pane, x, y);
+            let st = self.st.as_ref().unwrap();
+            let tab = &st.tabs[pane.idx];
             let code = if n > 0 {
                 MouseButtonCode::WheelUp
             } else {
@@ -1848,6 +1964,10 @@ impl App {
             Some(
                 a @ (Action::AgentStats
                 | Action::CommandPalette
+                | Action::LastTab
+                | Action::DetachPane
+                | Action::SelectAll
+                | Action::SelectVisible
                 | Action::Settings
                 | Action::NextTheme
                 | Action::ReloadConfig
@@ -1868,7 +1988,8 @@ impl App {
                 | Action::ToggleChanges
                 | Action::Search
                 | Action::SplitRight
-                | Action::SplitDown),
+                | Action::SplitDown
+                | Action::TogglePaneZoom),
             ) => {
                 self.close_stats();
                 return self.run_action(a);
@@ -2004,6 +2125,10 @@ impl App {
         let st = self.st();
         let Some(rn) = st.rename.as_mut() else { return };
         match &ev.logical_key {
+            Key::Named(NamedKey::Backspace) if ctrl => rn.delete_word(true),
+            Key::Named(NamedKey::Delete) if ctrl => rn.delete_word(false),
+            Key::Named(NamedKey::ArrowLeft) if ctrl => rn.step_word(true),
+            Key::Named(NamedKey::ArrowRight) if ctrl => rn.step_word(false),
             Key::Named(NamedKey::Backspace) => rn.backspace(),
             Key::Named(NamedKey::Delete) => rn.delete(),
             Key::Named(NamedKey::ArrowLeft) => rn.step(-1),
@@ -2027,5 +2152,50 @@ impl App {
             }
         }
         st.window.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{pane_at, wheel_steps, PaneGeo};
+    use alacritty_terminal::event::WindowSize;
+
+    #[test]
+    fn rueda_solo_en_el_panel_bajo_el_puntero() {
+        let pane = |idx, x, y| PaneGeo {
+            idx,
+            rect: [x, y, 100.0, 80.0],
+            x,
+            y,
+            ws: WindowSize {
+                num_lines: 5,
+                num_cols: 10,
+                cell_width: 10,
+                cell_height: 16,
+            },
+        };
+        let panes = [
+            pane(7, 0.0, 20.0),
+            pane(2, 102.0, 20.0),
+            pane(4, 102.0, 104.0),
+        ];
+        let at = |x, y| pane_at(&panes, x, y).map(|p| p.idx);
+        assert_eq!(at(0.0, 20.0), Some(7));
+        assert_eq!(at(100.0, 31.0), None);
+        assert_eq!(at(102.0, 20.0), Some(2));
+        assert_eq!(at(120.0, 103.0), None);
+        assert_eq!(at(150.0, 120.0), Some(4));
+        assert_eq!(at(40.0, 19.0), None);
+        assert_eq!(at(202.0, 120.0), None);
+    }
+
+    #[test]
+    fn fracciones_independientes_del_touchpad() {
+        let (mut a, mut b) = (0.0, 0.0);
+        assert_eq!(wheel_steps(&mut a, 0.75), 0);
+        assert_eq!(wheel_steps(&mut b, 0.5), 0);
+        assert_eq!(wheel_steps(&mut a, 0.5), 1);
+        assert_eq!(wheel_steps(&mut b, -1.5), -1);
+        assert_eq!((a, b), (0.25, 0.0));
     }
 }

@@ -66,28 +66,37 @@ enum Scan {
     OscEsc,
 }
 
+/// Posición tras el primer ESC ] del tramo. Sin ']' basta una búsqueda de un byte.
+/// Si el primero era texto (logs, JSON, etc.), busca el par completo de una vez en
+/// el resto: no vuelvas al bucle del escáner por cada corchete suelto.
+fn osc_body(bytes: &[u8]) -> Option<usize> {
+    let at = memchr::memchr(b']', bytes)?;
+    if at > 0 && bytes[at - 1] == 0x1b {
+        return Some(at + 1);
+    }
+    static OSC: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\x1b]"));
+    let rest = at + 1;
+    OSC.find(&bytes[rest..]).map(|offset| rest + offset + 2)
+}
+
 impl MarkScanner {
     /// Añade a `out` cada marca completada como (offset justo tras la secuencia, marca).
     pub fn scan(&mut self, bytes: &[u8], out: &mut Vec<(usize, Mark)>) {
         let mut i = 0;
         while i < bytes.len() {
             if self.state == Scan::Ground {
-                // Fuera de un OSC solo importa ESC ]: se salta hasta el siguiente ']' (el
-                // estado solo cambia si el byte anterior, ya dentro de este tramo, es ESC).
-                // Sin ']', se conserva un ESC final por si la secuencia sigue en otra lectura.
-                let Some(k) = memchr::memchr(b']', &bytes[i..]) else {
+                let Some(skip) = osc_body(&bytes[i..]) else {
+                    // El ']' podría llegar al principio de la próxima lectura.
                     if bytes.last() == Some(&0x1b) {
                         self.state = Scan::Esc;
                     }
                     return;
                 };
-                let at = i + k;
-                if k > 0 && bytes[at - 1] == 0x1b {
-                    self.buf.clear();
-                    self.overflow = false;
-                    self.state = Scan::Osc;
-                }
-                i = at + 1;
+                self.buf.clear();
+                self.overflow = false;
+                self.state = Scan::Osc;
+                i += skip;
                 continue;
             }
             let b = bytes[i];
@@ -617,6 +626,25 @@ pub struct Anchor {
     pub id: u32,
 }
 
+/// Salta desde la selección original, aunque sea un bloque sin error.
+/// Sin selección, el punto de partida es el prompt, después del último bloque.
+pub fn failed_index(
+    nav: &[Anchor],
+    bs: &BlockState,
+    pos: Option<usize>,
+    backwards: bool,
+) -> Option<usize> {
+    let failed = |i: &usize| {
+        bs.info(nav[*i].id)
+            .is_some_and(|b| matches!(b.status(), Status::Failed(_)))
+    };
+    if backwards {
+        (0..pos.unwrap_or(nav.len())).rev().find(failed)
+    } else {
+        (pos? + 1..nav.len()).find(failed)
+    }
+}
+
 /// Inicio de cada bloque entre `from` y `to` (incluidas), en orden.
 pub fn anchors<T>(term: &Term<T>, from: Line, to: Line) -> Vec<Anchor> {
     let from = from.max(term.topmost_line());
@@ -694,6 +722,9 @@ impl BlockRange {
                 }
                 if cell_link(cell) == Some((b'c', self.id)) {
                     out.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() {
+                        out.extend(extra);
+                    }
                     any = true;
                 }
             }
@@ -731,12 +762,51 @@ impl BlockRange {
             .to_string()
     }
 
+    /// Solo el comando y su salida: se omiten el prompt y las secciones sin contenido.
+    pub fn markdown<T>(&self, term: &Term<T>) -> String {
+        let mut out = String::new();
+        markdown_section(&mut out, "Comando", &self.command(term));
+        markdown_section(&mut out, "Salida", &self.output(term));
+        out
+    }
+
     pub fn whole<T>(&self, term: &Term<T>) -> String {
         let end = Point::new(self.end, Column(term.columns() - 1));
         term.bounds_to_string(Point::new(self.start, Column(0)), end)
             .trim_end()
             .to_string()
     }
+}
+
+/// Una cerca más larga que cualquier serie de comillas invertidas en el texto
+/// evita que un comando o los propios registros cierren el bloque de Markdown.
+fn markdown_section(out: &mut String, title: &str, body: &str) {
+    if body.is_empty() {
+        return;
+    }
+    let (mut run, mut longest) = (0, 0);
+    for b in body.bytes() {
+        if b == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("**");
+    out.push_str(title);
+    out.push_str("**\n\n");
+    out.push_str(&fence);
+    out.push_str("text\n");
+    out.push_str(body);
+    if !body.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&fence);
 }
 
 /// "350 ms", "1,2 s", "2 min 05 s"
@@ -755,6 +825,76 @@ pub fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_respeta_saltos_sangria_y_cercas() {
+        let mut text = String::new();
+        markdown_section(&mut text, "Comando", "");
+        assert!(text.is_empty());
+        markdown_section(&mut text, "Comando", "orden\n  dos");
+        markdown_section(&mut text, "Salida", "");
+        assert_eq!(text, "**Comando**\n\n```text\norden\n  dos\n```");
+        markdown_section(&mut text, "Salida", "```\n  `````\nfin\n");
+        assert_eq!(
+            text,
+            "**Comando**\n\n```text\norden\n  dos\n```\n\n**Salida**\n\n``````text\n```\n  `````\nfin\n``````"
+        );
+    }
+
+    #[test]
+    fn markdown_omite_prompt_y_conserva_unicode_y_salida_sin_salto_final() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::test::TermSize;
+
+        let mut term = Term::new(Default::default(), &TermSize::new(40, 10), VoidListener);
+        let blocks = std::sync::Mutex::new(BlockState::new(0));
+        crate::pty_loop::feed_bytes(
+            &mut term,
+            &blocks,
+            "\x1b]133;A\x07~/privado $ \x1b]133;B\x07echo cafe\u{301}\r\n\x1b]133;C\x07café"
+                .as_bytes(),
+            &VoidListener,
+        );
+        let id = blocks.lock().unwrap().last_run().unwrap();
+        let range = find_block(&term, id).unwrap();
+        assert_eq!(
+            range.markdown(&term),
+            "**Comando**\n\n```text\necho cafe\u{301}\n```\n\n**Salida**\n\n```text\ncafé\n```"
+        );
+    }
+
+    #[test]
+    fn navega_solo_por_errores_desde_cualquier_bloque() {
+        let mut bs = BlockState::new(0);
+        let nav: Vec<_> = (0..6).map(|id| Anchor { line: Line(0), id }).collect();
+        // 0 sin metadatos, 1 y 4 fallidos, 2 correcto, 3 en marcha y 5 en blanco.
+        for (id, exit) in [
+            (1, Some(1)),
+            (2, Some(0)),
+            (3, None),
+            (4, Some(127)),
+            (5, None),
+        ] {
+            bs.infos.push_back(BlockInfo {
+                id,
+                styled: false,
+                started: (id != 5).then(Instant::now),
+                duration: None,
+                exit,
+                branch: None,
+            });
+        }
+        let jump = |pos, back| failed_index(&nav, &bs, pos, back);
+        assert_eq!(jump(None, true), Some(4));
+        assert_eq!(jump(None, false), None);
+        assert_eq!(jump(Some(4), true), Some(1));
+        assert_eq!(jump(Some(2), true), Some(1));
+        assert_eq!(jump(Some(2), false), Some(4));
+        assert_eq!(jump(Some(1), false), Some(4));
+        assert_eq!(jump(Some(1), true), None);
+        assert_eq!(jump(Some(4), false), None);
+        assert_eq!(failed_index(&[], &bs, None, true), None);
+    }
 
     #[test]
     fn conserva_marcas_y_offsets_entre_lecturas() {
@@ -890,6 +1030,34 @@ mod tests {
             ]
         );
         assert!(whole.state == Scan::Esc && single.state == Scan::Esc);
+    }
+
+    #[test]
+    fn corchetes_densos_y_osc_interrumpidos_entre_lecturas() {
+        let mut bytes = b"[dato]]\x1b[0m".repeat(64);
+        bytes.extend_from_slice(b"]\x1b]133;A\x18]\x1b]133;B\x1a]]\x1b\x1b]133;C\x1b\\");
+        let output = bytes.len();
+        bytes.extend_from_slice(b"]]\x1b]7501;?\x07][]\x1b]133;D;4\x07]\x1b");
+        for cut in 0..=bytes.len() {
+            let mut scanner = MarkScanner::default();
+            let mut marks = Vec::new();
+            scanner.scan(&bytes[..cut], &mut marks);
+            let first = marks.len();
+            scanner.scan(&bytes[cut..], &mut marks);
+            for (end, _) in &mut marks[first..] {
+                *end += cut;
+            }
+            assert_eq!(
+                marks,
+                [
+                    (output, Mark::OutputStart),
+                    (bytes.len() - 2, Mark::CommandEnd(Some(4)))
+                ],
+                "corte {cut}"
+            );
+            assert_eq!(scanner.status, [(crate::status::Report::Query, false)]);
+            assert!(scanner.state == Scan::Esc);
+        }
     }
 
     #[test]

@@ -38,7 +38,19 @@ fn ss3_fkey(letter: char, m: ModifiersState) -> Vec<u8> {
     }
 }
 
+/// El teclado numérico envía lo mismo que las demás teclas también en modo de aplicación (DECKPAM):
+/// xterm solo usa los códigos propios con Bloq Num quitado, y winit no dice cómo está. Con ellos,
+/// Intro no ejecutaba la orden en zsh y las flechas escribían cifras en fish.
 pub fn key_to_bytes(ev: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option<Vec<u8>> {
+    encode_key(&ev.logical_key, ev.text.as_deref(), m, mode)
+}
+
+fn encode_key(
+    logical: &Key,
+    text: Option<&str>,
+    m: ModifiersState,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
     let app = mode.contains(TermMode::APP_CURSOR);
     let alt = |mut v: Vec<u8>| {
         if m.alt_key() {
@@ -46,7 +58,7 @@ pub fn key_to_bytes(ev: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option<
         }
         v
     };
-    if let Key::Named(named) = &ev.logical_key {
+    if let Key::Named(named) = logical {
         let bytes = match named {
             NamedKey::Enter => alt(vec![b'\r']),
             NamedKey::Backspace => alt(vec![if m.control_key() { 0x08 } else { 0x7f }]),
@@ -77,13 +89,13 @@ pub fn key_to_bytes(ev: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option<
             NamedKey::F10 => tilde_key(21, m),
             NamedKey::F11 => tilde_key(23, m),
             NamedKey::F12 => tilde_key(24, m),
-            _ => return ev.text.as_ref().map(|t| alt(t.as_bytes().to_vec())),
+            _ => return text.map(|t| alt(t.as_bytes().to_vec())),
         };
         return Some(bytes);
     }
 
     if m.control_key() {
-        if let Key::Character(s) = &ev.logical_key {
+        if let Key::Character(s) = logical {
             let mut chars = s.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 let b = match c.to_ascii_lowercase() {
@@ -104,9 +116,7 @@ pub fn key_to_bytes(ev: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option<
         }
     }
 
-    ev.text
-        .as_ref()
-        .filter(|t| !t.is_empty())
+    text.filter(|t| !t.is_empty())
         .map(|t| alt(t.as_bytes().to_vec()))
 }
 
@@ -225,6 +235,7 @@ pub enum MouseButtonCode {
     Left = 0,
     Middle = 1,
     Right = 2,
+    NoButton = 3,
     WheelUp = 64,
     WheelDown = 65,
 }
@@ -251,6 +262,18 @@ pub fn mouse_report(
         if !pressed {
             code = 3 + (code & !3);
         }
+        // 1005: la posición X10 (base 1 más 32) se codifica en uno o dos bytes.
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            if col > 2014 || line > 2014 {
+                return None;
+            }
+            let mut out = vec![0x1b, b'[', b'M', 32 + code];
+            for pos in [col, line] {
+                let c = char::from_u32(33 + pos as u32)?;
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            return Some(out);
+        }
         if col > 222 || line > 222 {
             return None;
         }
@@ -268,6 +291,49 @@ pub fn mouse_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_teclado_numerico_no_cambia_en_modo_de_aplicacion() {
+        let plain = ModifiersState::empty();
+        for mode in [TermMode::empty(), TermMode::APP_KEYPAD] {
+            let named = |k, text| encode_key(&Key::Named(k), text, plain, mode).unwrap();
+            assert_eq!(named(NamedKey::Enter, Some("\r")), b"\r");
+            assert_eq!(named(NamedKey::ArrowLeft, None), b"\x1b[D");
+            for c in ["+", "-", "*", "/", "4", "."] {
+                let key = Key::Character(c.into());
+                assert_eq!(
+                    encode_key(&key, Some(c), plain, mode).unwrap(),
+                    c.as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raton_utf8_y_movimiento_sin_boton() {
+        let report = |x, y, mode| {
+            mouse_report(
+                MouseButtonCode::NoButton,
+                true,
+                true,
+                x,
+                y,
+                ModifiersState::empty(),
+                mode,
+            )
+        };
+        let utf8 = TermMode::UTF8_MOUSE;
+        assert_eq!(report(94, 95, utf8).unwrap(), b"\x1b[MC\x7f\xc2\x80");
+        assert_eq!(report(223, 2014, utf8).unwrap(), b"\x1b[MC\xc4\x80\xdf\xbf");
+        assert_eq!(report(2015, 0, utf8), None);
+        assert_eq!(report(0, 2015, utf8), None);
+        assert_eq!(report(222, 0, TermMode::empty()).unwrap(), b"\x1b[MC\xff!");
+        assert_eq!(report(223, 0, TermMode::empty()), None);
+        assert_eq!(
+            report(223, 0, utf8 | TermMode::SGR_MOUSE).unwrap(),
+            b"\x1b[<35;224;1M"
+        );
+    }
 
     #[test]
     fn teclas_virtuales_de_windows() {

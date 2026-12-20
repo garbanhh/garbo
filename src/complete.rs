@@ -15,8 +15,10 @@
 //! escrito solo se manda lo que falta; si no, se borra la palabra (retroceso) y se escribe entera.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Filas visibles del menú.
 pub const MENU_ROWS: usize = 8;
@@ -752,29 +754,74 @@ fn find_git_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Rama actual del repositorio que contiene `dir` (o el commit abreviado si no hay rama), con una
-/// caché de 2 s: el dibujo la pide en cada fotograma.
+const BRANCH_TTL: Duration = Duration::from_secs(2);
+const MAX_BRANCH_DIRS: usize = 16;
+
+struct BranchEntry {
+    dir: PathBuf,
+    at: Instant,
+    branch: Option<String>,
+}
+
+/// Rama actual del repositorio que contiene `dir` (o el commit abreviado si no hay rama).
+/// La pide cada panel en cada fotograma: dos carpetas no deben invalidarse entre sí.
 pub fn git_branch(dir: &Path) -> Option<String> {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(PathBuf, Instant, Option<String>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((d, at, b)) = cache.as_ref() {
-        if d == dir && at.elapsed() < Duration::from_secs(2) {
-            return b.clone();
+    static CACHE: Mutex<VecDeque<BranchEntry>> = Mutex::new(VecDeque::new());
+    cached_branch(&CACHE, dir, Instant::now, read_git_branch)
+}
+
+fn cached_branch(
+    cache: &Mutex<VecDeque<BranchEntry>>,
+    dir: &Path,
+    now: impl Fn() -> Instant,
+    read: impl FnOnce(&Path) -> Option<String>,
+) -> Option<String> {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let entries = lock();
+        if let Some(hit) = entries
+            .iter()
+            .rev()
+            .find(|e| e.dir == dir && now().saturating_duration_since(e.at) < BRANCH_TTL)
+        {
+            // También se recuerda la ausencia de repositorio, sin renovar el plazo.
+            return hit.branch.clone();
         }
     }
-    let head = find_git_dir(dir).and_then(|g| std::fs::read_to_string(g.join("HEAD")).ok());
-    let b = head.and_then(|h| {
-        let h = h.trim();
-        let name = match h.strip_prefix("ref: refs/heads/") {
-            Some(b) => b.to_string(),
-            None => h.get(..7)?.to_string(),
-        };
-        (!name.is_empty() && !has_control(&name)).then_some(name)
+
+    // Ni la búsqueda de .git ni la lectura de HEAD bloquean la caché.
+    let branch = read(dir);
+    let mut entries = lock();
+    let at = now();
+    while entries
+        .front()
+        .is_some_and(|e| at.saturating_duration_since(e.at) >= BRANCH_TTL)
+    {
+        entries.pop_front();
+    }
+    // Otro lector pudo publicar un resultado mientras consultábamos el disco.
+    if let Some(hit) = entries.iter().find(|e| e.dir == dir) {
+        return hit.branch.clone();
+    }
+    if entries.len() == MAX_BRANCH_DIRS {
+        entries.pop_front();
+    }
+    entries.push_back(BranchEntry {
+        dir: dir.to_path_buf(),
+        at,
+        branch: branch.clone(),
     });
-    *cache = Some((dir.to_path_buf(), Instant::now(), b.clone()));
-    b
+    branch
+}
+
+fn read_git_branch(dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(find_git_dir(dir)?.join("HEAD")).ok()?;
+    let head = head.trim();
+    let name = match head.strip_prefix("ref: refs/heads/") {
+        Some(b) => b,
+        None => head.get(..7)?,
+    };
+    (!name.is_empty() && !has_control(name)).then(|| name.to_string())
 }
 
 /// Donde viven las referencias compartidas (en un *worktree*, la carpeta del repositorio principal).
@@ -1110,7 +1157,7 @@ const SYSTEMCTL: &[(&str, &str)] = &[
 // ---------- Comparación y orden ----------
 
 /// Minúscula y sin tilde (para comparar "videos" con "Vídeos").
-fn fold(c: char) -> char {
+pub(crate) fn fold(c: char) -> char {
     let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
@@ -1532,6 +1579,86 @@ mod tests {
     }
 
     #[test]
+    fn rama_en_dos_paneles_solo_consulta_una_vez_por_ruta() {
+        let cache = Mutex::new(VecDeque::new());
+        let start = Instant::now();
+        let mut reads = 0;
+        for ms in 0..1000 {
+            let at = start + Duration::from_millis(ms);
+            for (dir, expected) in [("repo", Some("main")), ("sin-git", None)] {
+                let branch = cached_branch(
+                    &cache,
+                    Path::new(dir),
+                    || at,
+                    |_| {
+                        assert!(
+                            cache.try_lock().is_ok(),
+                            "se lee el disco fuera del cerrojo"
+                        );
+                        reads += 1;
+                        expected.map(str::to_owned)
+                    },
+                );
+                assert_eq!(branch.as_deref(), expected);
+            }
+        }
+        assert_eq!(reads, 2, "2000 consultas a la caché, solo dos al lector");
+    }
+
+    #[test]
+    fn rama_caduca_por_ruta_sin_renovar_al_dibujar() {
+        let cache = Mutex::new(VecDeque::new());
+        let start = Instant::now();
+        let get = |dir: &str, ms, result: Option<&str>| {
+            cached_branch(
+                &cache,
+                Path::new(dir),
+                || start + Duration::from_millis(ms),
+                |_| result.map(str::to_owned),
+            )
+        };
+        assert_eq!(get("a", 0, None), None);
+        assert_eq!(get("b", 750, Some("main")).as_deref(), Some("main"));
+        assert_eq!(get("a", 1999, Some("nueva")), None);
+        assert_eq!(get("a", 2000, Some("nueva")).as_deref(), Some("nueva"));
+        assert_eq!(get("b", 2749, None).as_deref(), Some("main"));
+        assert_eq!(get("b", 2750, None), None);
+    }
+
+    #[test]
+    fn rama_descarta_la_mas_antigua_y_respeta_lecturas_concurrentes() {
+        let cache = Mutex::new(VecDeque::new());
+        let at = Instant::now();
+        let get = |i: usize, branch: &str| {
+            cached_branch(
+                &cache,
+                Path::new(&format!("dir{i}")),
+                || at,
+                |_| Some(branch.to_owned()),
+            )
+        };
+        for i in 0..=MAX_BRANCH_DIRS {
+            get(i, "main");
+        }
+        assert_eq!(cache.lock().unwrap().len(), MAX_BRANCH_DIRS);
+        assert_eq!(get(1, "nueva").as_deref(), Some("main"));
+        assert_eq!(get(0, "nueva").as_deref(), Some("nueva"));
+        // Un segundo lector publica entre la consulta y la inserción del primero.
+        let result = cached_branch(
+            &cache,
+            Path::new("otro"),
+            || at,
+            |dir| {
+                assert!(cache.try_lock().is_ok());
+                cached_branch(&cache, dir, || at, |_| Some("reciente".into()));
+                Some("anterior".into())
+            },
+        );
+        assert_eq!(result.as_deref(), Some("reciente"));
+        assert_eq!(cache.lock().unwrap().len(), MAX_BRANCH_DIRS);
+    }
+
+    #[test]
     fn ramas_de_git() {
         let dir = std::env::temp_dir().join(format!("garbo-git-{}", std::process::id()));
         let g = dir.join(".git");
@@ -1548,6 +1675,15 @@ mod tests {
         .unwrap();
         std::fs::write(g.join("config"), "[core]\n[remote \"origin\"]\n\turl = x\n").unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(g.join("HEAD"), "ref: refs/heads/feature/menu\n").unwrap();
+        assert_eq!(
+            read_git_branch(&dir.join("src")).as_deref(),
+            Some("feature/menu")
+        );
+        std::fs::write(g.join("HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(read_git_branch(&dir).as_deref(), Some("0123456"));
+        std::fs::write(g.join("HEAD"), "ref: refs/heads/no\tsana\n").unwrap();
+        assert_eq!(read_git_branch(&dir), None);
         let cwd = Some(dir.join("src"));
         let labels = |q: &str| {
             complete(q, cwd.as_deref())

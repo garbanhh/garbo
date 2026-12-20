@@ -91,6 +91,30 @@ struct Layout {
     header_h: f32,
 }
 
+/// Anchos dentro de una tarjeta de puerto, sin los márgenes de los lados.
+struct PortCard {
+    badge: f32,
+    text: f32,
+    arrow: bool,
+}
+
+impl PortCard {
+    fn fit(width: f32, number: f32, web: bool, s: f32) -> Self {
+        // El número no se abrevia. Si el panel se estrecha, se quitan primero
+        // los detalles, luego la flecha y por último el relleno de la etiqueta.
+        let width = width.max(0.0);
+        let arrow = web && width >= number + 34.0 * s;
+        let free = width - if arrow { 22.0 * s } else { 0.0 };
+        let badge = (number + 16.0 * s).max(56.0 * s).min(free);
+        let text = free - badge - 10.0 * s;
+        Self {
+            badge,
+            text: if text >= 32.0 * s { text } else { 0.0 },
+            arrow,
+        }
+    }
+}
+
 fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
@@ -486,14 +510,17 @@ impl PanelState {
             if self.ports_loaded && web.is_empty() {
                 let t = "No hay servidores web";
                 let tw = p.ui_measure(t);
-                p.ui_text_in(
-                    x + (w - tw) / 2.0,
-                    sec.y + l.header_h,
-                    2.0 * lh + 16.0 * s,
-                    t,
-                    dimc,
-                    w,
-                );
+                let top = sec.y + l.header_h;
+                let empty_h = 2.0 * lh + 16.0 * s;
+                if !chrome.floating {
+                    p.ui_text_in(x + (w - tw) / 2.0, top, empty_h, t, dimc, w);
+                } else {
+                    let available = (y + h - top).min(empty_h);
+                    if available >= lh && w > 2.0 * pad {
+                        let ew = (w - 2.0 * pad).min(tw);
+                        p.ui_text_in(x + (w - ew) / 2.0, top, available, t, dimc, ew);
+                    }
+                }
             }
             for &(hit, ry, rh) in &l.rows {
                 match hit {
@@ -502,20 +529,76 @@ impl PanelState {
                             continue;
                         };
                         let over = self.hover == Some(hit);
-                        if chrome.floating && info.web {
-                            // Flotante: cada servidor en su tarjeta (puerto, programa y dirección).
-                            let a = if over { 0.07 } else { 0.04 };
-                            let (cx0, cw) = (x + 8.0 * s, w - 16.0 * s);
+                        let proc_name = info.process.as_deref().unwrap_or("sistema");
+                        if chrome.floating {
+                            let available = w - 2.0 * pad;
+                            if available <= 0.0 {
+                                continue;
+                            }
+                            let t = port.to_string();
+                            let tw = p.ui_measure(&t).ceil();
+                            let card = PortCard::fit(available, tw, info.web, s);
+                            let cy = ry + rh / 2.0;
+                            let tx = x + pad;
+                            let bh = (lh + 6.0 * s).min(rh - 6.0 * s);
+                            let accent = if info.web {
+                                theme.accent
+                            } else {
+                                theme.foreground
+                            };
                             p.rounded(
-                                cx0,
+                                x + 8.0 * s,
                                 ry + 3.0 * s,
-                                cw,
+                                w - 16.0 * s,
                                 rh - 6.0 * s,
                                 theme.foreground,
-                                a,
+                                if over && info.web { 0.08 } else { 0.04 },
                                 (10.0 * s).round(),
                             );
-                        } else if over {
+                            if tw <= card.badge {
+                                p.rounded(
+                                    tx,
+                                    cy - bh / 2.0,
+                                    card.badge,
+                                    bh,
+                                    accent,
+                                    if info.web { 0.16 } else { 0.06 },
+                                    (7.0 * s).round(),
+                                );
+                                p.ui_text_in(
+                                    tx + (card.badge - tw) / 2.0,
+                                    ry,
+                                    rh,
+                                    &t,
+                                    theme.foreground,
+                                    tw,
+                                );
+                            }
+                            if card.text > 0.0 {
+                                let nx = tx + card.badge + 10.0 * s;
+                                if info.web {
+                                    let sh = p.ui_line_h(UiVariant::Small);
+                                    let ny = (cy - (lh + sh) / 2.0).round();
+                                    p.ui_text(nx, ny, proc_name, theme.foreground, card.text);
+                                    p.ui_text_v(
+                                        nx,
+                                        ny + lh,
+                                        "localhost",
+                                        dimc,
+                                        card.text,
+                                        UiVariant::Small,
+                                    );
+                                } else {
+                                    p.ui_text_in(nx, ry, rh, proc_name, dimc, card.text);
+                                }
+                            }
+                            if card.arrow {
+                                let c = if over { theme.foreground } else { dimc };
+                                open_arrow(p, x + w - pad - 6.0 * s, cy, s, c);
+                            }
+                            continue;
+                        }
+                        if over {
                             p.rounded(
                                 x + 6.0 * s,
                                 ry + 2.0 * s,
@@ -526,24 +609,7 @@ impl PanelState {
                                 (8.0 * s).round(),
                             );
                         }
-                        let proc_name = info.process.clone().unwrap_or_else(|| "sistema".into());
-                        if chrome.floating && info.web {
-                            let tx = x + pad + 2.0 * s;
-                            let t = port.to_string();
-                            p.ui_text_in(tx, ry, rh, &t, theme.foreground, w * 0.3);
-                            let nx = tx + (64.0 * s).round();
-                            let sh = p.ui_line_h(UiVariant::Small);
-                            let ny = (ry + (rh - lh - sh) / 2.0).round();
-                            p.ui_text(
-                                nx,
-                                ny,
-                                &proc_name,
-                                theme.foreground,
-                                x + w - pad - 24.0 * s - nx,
-                            );
-                            p.ui_text_v(nx, ny + lh, "localhost", dimc, w * 0.4, UiVariant::Small);
-                        }
-                        if info.web && !chrome.floating {
+                        if info.web {
                             p.circle(
                                 x + pad + 4.0 * s,
                                 ry + 8.0 * s + lh / 2.0,
@@ -559,7 +625,7 @@ impl PanelState {
                                 theme.foreground,
                                 w - (tx - x) - pad - 20.0 * s,
                             );
-                            p.ui_text(tx, ry + 8.0 * s + lh, &proc_name, dimc, w - (tx - x) - pad);
+                            p.ui_text(tx, ry + 8.0 * s + lh, proc_name, dimc, w - (tx - x) - pad);
                             // Flecha "abrir en el navegador"
                             let ax = x + w - pad - 6.0 * s;
                             let ay = ry + 8.0 * s + lh / 2.0;
@@ -568,34 +634,8 @@ impl PanelState {
                             } else {
                                 dimc
                             };
-                            p.line(
-                                ax - 5.0 * s,
-                                ay + 5.0 * s,
-                                ax + 4.0 * s,
-                                ay - 4.0 * s,
-                                1.4 * s,
-                                c,
-                                1.0,
-                            );
-                            p.line(
-                                ax - 2.0 * s,
-                                ay - 4.0 * s,
-                                ax + 4.0 * s,
-                                ay - 4.0 * s,
-                                1.4 * s,
-                                c,
-                                1.0,
-                            );
-                            p.line(
-                                ax + 4.0 * s,
-                                ay - 4.0 * s,
-                                ax + 4.0 * s,
-                                ay + 2.0 * s,
-                                1.4 * s,
-                                c,
-                                1.0,
-                            );
-                        } else if !info.web {
+                            open_arrow(p, ax, ay, s, c);
+                        } else {
                             let tx = x + pad + 16.0 * s;
                             let t = format!(":{port}");
                             let tw = p.ui_text_in(tx, ry, rh, &t, dimc, w * 0.3);
@@ -603,7 +643,7 @@ impl PanelState {
                                 tx + tw + 12.0 * s,
                                 ry,
                                 rh,
-                                &proc_name,
+                                proc_name,
                                 dimc,
                                 w - (tx - x) - tw - pad,
                             );
@@ -1039,6 +1079,36 @@ fn robot_icon(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Rgb, bg: Rgb) {
     p.circle(cx, cy - 7.0 * s, 1.5 * s, c, 1.0);
 }
 
+fn open_arrow(p: &mut Painter, ax: f32, ay: f32, s: f32, c: Rgb) {
+    p.line(
+        ax - 5.0 * s,
+        ay + 5.0 * s,
+        ax + 4.0 * s,
+        ay - 4.0 * s,
+        1.4 * s,
+        c,
+        1.0,
+    );
+    p.line(
+        ax - 2.0 * s,
+        ay - 4.0 * s,
+        ax + 4.0 * s,
+        ay - 4.0 * s,
+        1.4 * s,
+        c,
+        1.0,
+    );
+    p.line(
+        ax + 4.0 * s,
+        ay - 4.0 * s,
+        ax + 4.0 * s,
+        ay + 2.0 * s,
+        1.4 * s,
+        c,
+        1.0,
+    );
+}
+
 fn globe_icon(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Rgb) {
     p.ring(cx, cy, 6.5 * s, 1.4 * s, c, 1.0);
     p.line(cx - 6.5 * s, cy, cx + 6.5 * s, cy, 1.3 * s, c, 1.0);
@@ -1048,6 +1118,84 @@ fn globe_icon(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Rgb) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tarjetas_de_puertos_sin_solapamiento() {
+        for s in [1.0, 1.25, 1.75, 2.0] {
+            for w in [0.0, 28.0, 52.0, 80.0, 140.0, 308.0] {
+                for web in [false, true] {
+                    let card = PortCard::fit(w * s, 44.0 * s, web, s);
+                    let mut total = card.badge;
+                    if card.text > 0.0 {
+                        total += 10.0 * s + card.text;
+                    }
+                    if card.arrow {
+                        total += 22.0 * s;
+                    }
+                    assert!(card.badge >= 0.0 && total <= w * s);
+                    assert!(w < 44.0 || card.badge >= 44.0 * s);
+                    assert!(!card.arrow || web);
+                    if w >= 140.0 {
+                        assert_eq!(card.arrow, web);
+                        assert!(card.text > 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filas_del_panel_compartido_con_datos_de_prueba() {
+        let st = PanelState {
+            agents: true,
+            ports: true,
+            ports_loaded: true,
+            more_ports: true,
+            ports_data: vec![
+                PortInfo {
+                    port: 12345,
+                    web: true,
+                    process: Some("ejemplo".repeat(50)),
+                },
+                PortInfo {
+                    port: 54321,
+                    web: false,
+                    process: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let m = Metrics::from_ui(17.0);
+        let now = Instant::now();
+        for height in [170.0, 420.0] {
+            let l = st.layout(&[0], 0.0, 0.0, 280.0, height, 1.0, m, now);
+            let mut rows = vec![];
+            for &(hit, ry, rh) in &l.rows {
+                if let Hit::Port(n) = hit {
+                    assert!(ry + rh <= height);
+                    let at = st.hit(
+                        120.0,
+                        ry + rh / 2.0,
+                        &[0],
+                        0.0,
+                        0.0,
+                        280.0,
+                        height,
+                        1.0,
+                        m,
+                        now,
+                    );
+                    assert_eq!(at, Some(hit));
+                    rows.push(n);
+                }
+            }
+            if height > 300.0 {
+                assert_eq!(rows, [12345, 54321]);
+            } else {
+                assert!(rows.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn despliegue_animado() {

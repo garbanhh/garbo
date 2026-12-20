@@ -329,16 +329,27 @@ impl Config {
     }
 
     pub(crate) fn load_at(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(cfg) => cfg,
-                Err(e) => {
+        match Self::read_at(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
                     log::error!("Error en {}: {e}", path.display());
-                    Self::default()
                 }
-            },
-            Err(_) => Self::default(),
+                Self::default()
+            }
         }
+    }
+
+    /// Lee el TOML sin sustituir un error por valores predeterminados.
+    pub(crate) fn read_at(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// La sesión activa, incluido su historial, conserva todas sus opciones si falla la lectura.
+    pub(crate) fn reload_at(&mut self, path: &Path) -> io::Result<()> {
+        *self = Self::read_at(path)?;
+        Ok(())
     }
 
     /// Guarda los valores que se pueden cambiar desde Ajustes. Edita el documento con toml_edit
@@ -690,6 +701,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recarga_conserva_configuracion_si_falla_y_aplica_la_siguiente_valida() {
+        let dir = crate::temp_dir::TempDir::new_in(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("config.toml");
+        let text = "theme = 'nord'\n[terminal]\nscrollback = 55000\n";
+        fs::write(&path, text).unwrap();
+        let mut cfg = Config::read_at(&path).unwrap();
+        for bad in ["[terminal", "[terminal]\nscrollback = 'mucho'"] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(
+                cfg.reload_at(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                (cfg.theme.as_str(), cfg.terminal.scrollback),
+                ("nord", 55000)
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            cfg.reload_at(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(cfg.terminal.scrollback, 55000);
+        fs::write(&path, "[terminal]\nscrollback = 54321\n").unwrap();
+        cfg.reload_at(&path).unwrap();
+        assert_eq!(cfg.terminal.scrollback, 54321);
+        assert_eq!(cfg.theme, Config::default().theme);
+    }
+
+    #[test]
     fn guardar_rechaza_toml_invalido_sin_tocar_el_archivo() {
         let dir = crate::temp_dir::TempDir::new_in(&std::env::temp_dir()).unwrap();
         let path = dir.path().join("config.toml");
@@ -821,6 +863,62 @@ mod tests {
         };
         assert_eq!(cfg.theme().style.tabs, Tabs::Folder);
         assert_eq!(Theme::names(), ALL_NAMES);
+    }
+
+    #[test]
+    fn temas_de_alto_contraste() {
+        // Luminancia relativa sRGB. Solo en pruebas: no se calcula al dibujar.
+        fn luz(Rgb(r, g, b): Rgb) -> f64 {
+            let canal = |x: u8| {
+                let v = f64::from(x) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * canal(r) + 0.7152 * canal(g) + 0.0722 * canal(b)
+        }
+        let contraste = |a: Rgb, b: Rgb| {
+            let (a, b) = (luz(a), luz(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (nombre, oscuro) in [("farol", true), ("marfil", false)] {
+            assert!(Theme::names().contains(&nombre));
+            let t = Theme::builtin(nombre).unwrap();
+            assert_eq!(luz(t.foreground) > luz(t.background), oscuro);
+            for fondo in [t.background, t.tab_bar, t.tab_active] {
+                for color in [t.foreground, t.accent, t.cursor] {
+                    assert!(
+                        contraste(color, fondo) >= 7.0,
+                        "{nombre}: {color:?} / {fondo:?}"
+                    );
+                }
+            }
+            assert!(contraste(t.foreground, t.selection) >= 4.5, "{nombre}");
+            assert!(contraste(t.selection, t.background) >= 3.0, "{nombre}");
+            // Colores cromáticos, normales y brillantes (sin los blancos y negros ANSI).
+            for i in (1..=6).chain(9..=14) {
+                assert!(
+                    contraste(t.palette[i], t.background) >= 4.5,
+                    "{nombre}: ANSI {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alto_contraste_respeta_las_preferencias() {
+        for nombre in ["farol", "marfil"] {
+            let cfg: Config = toml::from_str(&format!(
+                "theme = '{nombre}'\n[style]\ntabs = 'brackets'\n[colors]\naccent = '#123456'"
+            ))
+            .unwrap();
+            let tema = cfg.theme();
+            assert_eq!(tema.style.tabs, Tabs::Brackets);
+            assert_eq!(tema.accent, Rgb(0x12, 0x34, 0x56));
+            assert_eq!(tema.background, Theme::builtin(nombre).unwrap().background);
+        }
     }
 
     #[test]
@@ -964,6 +1062,8 @@ const ALL_NAMES: &[&str] = &[
     "glaciar",
     "tinta",
     "cobalto",
+    "farol",
+    "marfil",
 ];
 
 impl Theme {
@@ -1249,6 +1349,32 @@ impl Theme {
                     0x4A5E9E, 0xFF8F8F, 0x8AF0AE, 0xFFE27A, 0xA6CAFF, 0xEDB0FF, 0x85F0F0, 0xFFFFFF,
                 ],
             ),
+            "farol" => (
+                0xFFFDF7,
+                0x090D12,
+                0xFFE4A6,
+                0x42627D,
+                0x05070A,
+                0x23354A,
+                0xFFD260,
+                [
+                    0x18202A, 0xFF8F82, 0x80E2AC, 0xFFD260, 0x83BBFF, 0xE5A3FF, 0x61DFE3, 0xE4E5DF,
+                    0x90A0B1, 0xFFADA3, 0xA7FBD0, 0xFFE4A6, 0xABD5FF, 0xF4C7FF, 0xA2F7F9, 0xFFFFFF,
+                ],
+            ),
+            "marfil" => (
+                0x151320,
+                0xFFFCF1,
+                0x351D70,
+                0x7094B5,
+                0xEFE9DC,
+                0xE3ECF7,
+                0x193685,
+                [
+                    0x191726, 0x951E27, 0x005C40, 0x6B4600, 0x193685, 0x732575, 0x00595F, 0xD3CCBD,
+                    0x52515D, 0xB12532, 0x006A4B, 0x815400, 0x2359AA, 0x8F3488, 0x006B74, 0xFFFFFF,
+                ],
+            ),
             _ => return None,
         };
         let style = Self::builtin_style(name);
@@ -1393,6 +1519,24 @@ impl Theme {
                 Compact,
                 Solid,
                 0,
+            ),
+            "farol" => s(
+                Tabs::Outline,
+                Prompt::Solid,
+                Blocks::Bar,
+                Buttons::Icons,
+                Tall,
+                Solid,
+                8,
+            ),
+            "marfil" => s(
+                Tabs::TopLine,
+                Prompt::Underline,
+                Blocks::Header,
+                system,
+                Normal,
+                Solid,
+                3,
             ),
             _ => Style::default(),
         }

@@ -84,11 +84,40 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,garbo=info"))
         .init();
 
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
+        let path = args
+            .next()
+            .map(std::path::PathBuf::from)
+            .or_else(config::Config::path);
+        if args.next().is_some() {
+            eprintln!("Uso: garbo --check-config [ARCHIVO]");
+            std::process::exit(2);
+        }
+        let Some(path) = path else {
+            eprintln!("garbo: no se encontró la carpeta de configuración");
+            std::process::exit(1);
+        };
+        if let Err(e) = config::Config::read_at(&path) {
+            eprintln!("garbo: {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        println!("Configuración válida: {}", path.display());
+        return;
+    }
+    if matches!(
+        first.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some("--help" | "-h")
+    ) {
+        println!("Garbo — terminal con pestañas\n\nUso: garbo [OPCIÓN]\n  --check-config [ARCHIVO]  Comprobar el TOML sin abrir una ventana\n  --print-config-path       Mostrar la ruta de configuración\n  -V, --version             Mostrar la versión\n  -h, --help                Mostrar esta ayuda");
+        return;
+    }
+    if std::env::args_os().any(|a| a == "--version" || a == "-V") {
         println!("garbo {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if std::env::args().any(|a| a == "--print-config-path") {
+    if std::env::args_os().any(|a| a == "--print-config-path") {
         if let Some(p) = config::Config::path() {
             println!("{}", p.display());
         }

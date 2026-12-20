@@ -1,6 +1,6 @@
 [package]
 name = "garbo"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 description = "Terminal GPU ligera, rápida y personalizable con pestañas y bloques de comandos"
 license = "MIT"
@@ -17,6 +17,8 @@ memchr = "2"
 rustc-hash = "1.1"
 # Clave de firma en armadura ASCII a binario para gpgv (ya está en el árbol vía alacritty_terminal)
 base64 = "0.22"
+# Búsqueda con expresiones regulares (ya está en el árbol vía alacritty_terminal)
+regex-automata = "0.4"
 polling = "3"
 # Ventana y eventos
 winit = "0.30"

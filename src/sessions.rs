@@ -129,10 +129,10 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Recalcula el estado. `viewing` = la pestaña está a la vista del usuario. `report`: lo que
-    /// informa el propio programa (OSC 7501), que manda sobre la heurística de salida reciente.
-    /// `running`: el comando en marcha según las marcas del shell; por ssh, el del servidor (con
-    /// la integración de Garbo allí), que es como se sabe qué agente corre al otro lado.
+    /// Recalcula el estado. `viewing` = la pestaña está a la vista del usuario.
+    /// `read` lee el informe del programa (OSC 7501) y, solo si se pide, el comando en marcha
+    /// según las marcas del shell (por ssh, el del servidor). Ambos bajo el mismo candado,
+    /// pero sin adquirirlo en las pestañas sin agente entre dos identificaciones.
     /// Devuelve `true` si cambió algo visible.
     pub fn refresh(
         &mut self,
@@ -140,15 +140,14 @@ impl Session {
         last_output: Instant,
         viewing: bool,
         now: Instant,
-        report: Option<Summary>,
-        running: Option<&str>,
+        read: impl FnOnce(bool) -> (Option<Summary>, Option<String>),
     ) -> bool {
         let identify = self
             .checked
             .is_none_or(|t| now.duration_since(t) >= IDENTIFY_EVERY);
-        let mut present = self.agent.is_some() && self.status != Status::Exited;
+        let present = self.agent.is_some() && self.status != Status::Exited;
         let mut changed = false;
-        if identify {
+        let mut report = if identify {
             self.checked = Some(now);
             let pgid = probe.and_then(Probe::foreground);
             let remote = pgid.is_some_and(is_remote_session);
@@ -156,9 +155,16 @@ impl Session {
                 self.remote = remote;
                 changed = true;
             }
+            let local = pgid.and_then(identify_agent);
+            let (report, running) = if local.is_some() || remote {
+                read(remote && local.is_none())
+            } else {
+                (None, None)
+            };
             // Por ssh no hay archivos de sesión que leer aquí: sin subagentes.
             let far = || {
                 running
+                    .as_deref()
                     .filter(|_| remote)
                     .and_then(agent_from_command)
                     .map(|a| Agent {
@@ -166,7 +172,7 @@ impl Session {
                         ..a
                     })
             };
-            match pgid.and_then(identify_agent).or_else(far) {
+            match local.or_else(far) {
                 Some(a) => {
                     self.pid = pgid;
                     if self.agent != Some(a) || self.status == Status::Exited {
@@ -174,7 +180,6 @@ impl Session {
                         self.set(Status::Waiting, now);
                         changed = true;
                     }
-                    present = true;
                 }
                 None if present => {
                     self.pid = None;
@@ -183,17 +188,20 @@ impl Session {
                     self.set(Status::Exited, now);
                     return true;
                 }
-                None => {}
+                None => return changed,
             }
-        }
-        if !present {
-            return changed;
-        }
+            report
+        } else if present {
+            // Las novedades OSC no esperan a la identificación siguiente.
+            read(false).0
+        } else {
+            return false;
+        };
         self.reported = report.as_ref().map(|r| r.state);
         let detail = report
-            .as_ref()
+            .as_mut()
             .filter(|r| matches!(r.state, State::Working | State::Blocked))
-            .and_then(|r| r.msg.clone());
+            .and_then(|r| r.msg.take());
         if detail != self.detail {
             self.detail = detail;
             changed = true;
@@ -393,6 +401,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mil_eventos_sin_agente_no_leen_bloques_ni_aplazan_identificacion() {
+        let t0 = Instant::now();
+        let mut s = Session::default();
+        let mut reads = 0;
+        let mut read = |_| {
+            reads += 1;
+            (None, None)
+        };
+        for i in 0..1000 {
+            let now = t0 + Duration::from_micros(i * 500);
+            assert!(!s.refresh(None, t0, false, now, &mut read));
+        }
+        assert_eq!(s.checked, Some(t0));
+        let next = t0 + IDENTIFY_EVERY;
+        assert!(!s.refresh(None, t0, false, next, &mut read));
+        assert_eq!(s.checked, Some(next));
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn agente_local_o_remoto_atiende_avisos_entre_identificaciones_y_detecta_cierre() {
+        let t0 = Instant::now();
+        for remote in [false, true] {
+            let mut s = Session {
+                agent: agent_by_name("codex"),
+                pid: Some(5),
+                checked: Some(t0),
+                remote,
+                ..Default::default()
+            };
+            let report = |state| {
+                move |command: bool| {
+                    assert!(!command);
+                    (
+                        Some(Summary {
+                            state,
+                            kind: Some(Kind::Permission),
+                            msg: Some("detalle".into()),
+                        }),
+                        None,
+                    )
+                }
+            };
+            assert!(s.refresh(None, t0, false, t0, report(State::Blocked)));
+            assert_eq!(s.status, Status::Blocked(Some(Kind::Permission)));
+            assert_eq!(s.detail.as_deref(), Some("detalle"));
+            let t1 = t0 + Duration::from_millis(1);
+            assert!(s.refresh(None, t0, false, t1, report(State::Done)));
+            assert_eq!(s.status, Status::Done);
+            assert_eq!(s.detail, None);
+            assert!(s.refresh(None, t0, true, t1, report(State::Done)));
+            assert_eq!(s.status, Status::Waiting);
+            assert_eq!(s.remote, remote);
+            // Sin proceso en primer plano, el cierre vence al informe anterior.
+            let next = t0 + IDENTIFY_EVERY;
+            assert!(s.refresh(None, t0, false, next, |_| unreachable!()));
+            assert_eq!(s.status, Status::Exited);
+            assert_eq!(s.pid, None);
+            assert_eq!(s.reported, None);
+            assert!(!s.remote);
+            assert!(!s.refresh(None, t0, false, next, |_| unreachable!()));
+        }
+    }
+
+    #[test]
     fn transiciones_de_estado() {
         let mut s = Session {
             agent: Some(Agent {
@@ -406,15 +479,15 @@ mod tests {
         let t0 = Instant::now();
         // Evita re-identificar (no hay PTY en el test): se marca como recién comprobado.
         s.checked = Some(t0);
-        assert!(s.refresh(None, t0, false, t0, None, None));
+        assert!(s.refresh(None, t0, false, t0, |_| (None, None)));
         assert_eq!(s.status, Status::Working);
         // Deja de escribir sin que se mire la pestaña: Terminado (pendiente de ver).
         let t1 = t0 + WORK_WINDOW + Duration::from_millis(200);
         s.checked = Some(t1);
-        s.refresh(None, t0, false, t1, None, None);
+        s.refresh(None, t0, false, t1, |_| (None, None));
         assert_eq!(s.status, Status::Done);
         // Al mirarla pasa a Esperando.
-        s.refresh(None, t0, true, t1, None, None);
+        s.refresh(None, t0, true, t1, |_| (None, None));
         assert_eq!(s.status, Status::Waiting);
     }
 

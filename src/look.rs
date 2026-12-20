@@ -359,6 +359,8 @@ pub enum Nav {
     NextSection,
     PrevSection,
     Activate,
+    Undo,
+    Redo,
 }
 
 /// Lo que se está arrastrando con el ratón.
@@ -420,6 +422,78 @@ struct Grid {
     row_h: f32,
 }
 
+/// Solo se guarda el ajuste editado, no una copia de la configuración completa.
+/// El tema sí arrastra toda la forma: al cambiarlo se recalculan sus excepciones.
+#[derive(PartialEq)]
+enum Edit {
+    Theme(String, StyleOverrides),
+    Style(StyleOverrides),
+    Position(Position),
+    Width(Width),
+    Align(Align),
+    Working(Working),
+    Cursor(CursorStyle),
+    Opacity(f32),
+}
+
+impl Edit {
+    fn before(c: Control, cfg: &Config) -> Self {
+        match c {
+            Control::Theme => Self::Theme(cfg.theme.clone(), cfg.style),
+            Control::Position => Self::Position(cfg.tabs.position),
+            Control::Width => Self::Width(cfg.tabs.width),
+            Control::Align => Self::Align(cfg.tabs.align),
+            Control::Working => Self::Working(cfg.tabs.working),
+            Control::Cursor => Self::Cursor(cfg.terminal.cursor_style),
+            Control::Opacity => Self::Opacity(cfg.window.opacity),
+            _ => Self::Style(cfg.style),
+        }
+    }
+
+    /// Intercambiar, en vez de volver a elegir el índice, conserva valores escritos
+    /// a mano que no están en las listas y deja lista la operación inversa.
+    fn swap(&mut self, cfg: &mut Config) -> Change {
+        use std::mem::swap;
+        match self {
+            Self::Theme(name, style) => {
+                swap(name, &mut cfg.theme);
+                swap(style, &mut cfg.style);
+                Change::Style
+            }
+            Self::Style(v) => {
+                swap(v, &mut cfg.style);
+                Change::Style
+            }
+            Self::Position(v) => {
+                swap(v, &mut cfg.tabs.position);
+                Change::Layout
+            }
+            Self::Width(v) => {
+                swap(v, &mut cfg.tabs.width);
+                Change::Layout
+            }
+            Self::Align(v) => {
+                swap(v, &mut cfg.tabs.align);
+                Change::Redraw
+            }
+            Self::Working(v) => {
+                swap(v, &mut cfg.tabs.working);
+                Change::Redraw
+            }
+            Self::Cursor(v) => {
+                swap(v, &mut cfg.terminal.cursor_style);
+                Change::TermOptions
+            }
+            Self::Opacity(v) => {
+                swap(v, &mut cfg.window.opacity);
+                Change::Redraw
+            }
+        }
+    }
+}
+
+const HISTORY_LIMIT: usize = 32;
+
 pub struct LookEditor {
     /// Ancho del panel respecto al de la ventana.
     pub ratio: f32,
@@ -442,6 +516,10 @@ pub struct LookEditor {
     /// Hay que dejar a la vista el control con el foco (tras moverlo con el teclado).
     follow: bool,
     drawn: Option<Drawn>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    /// El arrastre muestra cada paso en vivo, pero cuenta como un solo cambio.
+    slide_start: Option<(Control, Edit)>,
 }
 
 /// Rapidez de la animación del desplazamiento (1/s): en ~0,15 s llega casi al destino.
@@ -463,6 +541,9 @@ impl LookEditor {
             moving: false,
             follow: true,
             drawn: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            slide_start: None,
         }
     }
 
@@ -533,7 +614,44 @@ impl LookEditor {
             self.focus_on(c);
             return Change::None;
         }
-        self.choose(c, i, cfg)
+        if self.dragging == Some(Drag::Slider(c)) {
+            self.slide_start
+                .get_or_insert_with(|| (c, Edit::before(c, cfg)));
+            self.choose_value(c, i, cfg)
+        } else {
+            self.choose(c, i, cfg)
+        }
+    }
+
+    pub fn finish_drag(&mut self, cfg: &Config) -> Option<Drag> {
+        if let Some((c, before)) = self.slide_start.take() {
+            if before != Edit::before(c, cfg) {
+                self.record(before);
+            }
+        }
+        self.dragging.take()
+    }
+
+    fn record(&mut self, edit: Edit) {
+        if self.undo.len() == HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(edit);
+        self.redo.clear();
+    }
+
+    fn replay(&mut self, redo: bool, cfg: &mut Config) -> Change {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let Some(mut edit) = from.pop() else {
+            return Change::None;
+        };
+        let change = edit.swap(cfg);
+        to.push(edit);
+        change
     }
 
     pub fn set_section(&mut self, i: usize) {
@@ -560,9 +678,13 @@ impl LookEditor {
     /// Teclado: ↑ ↓ cambian de control; ← → cambian su valor (y se aplica); Tab y Mayús+Tab,
     /// de sección; Intro o espacio marcan la casilla.
     pub fn nav(&mut self, n: Nav, cfg: &mut Config) -> Change {
+        if matches!(self.dragging, Some(Drag::Slider(_))) {
+            self.finish_drag(cfg);
+        }
         let controls = self.controls();
         let count = SECTIONS.len();
         match n {
+            Nav::Undo | Nav::Redo => return self.replay(n == Nav::Redo, cfg),
             Nav::NextSection => self.set_section((self.section + 1) % count),
             Nav::PrevSection => self.set_section((self.section + count - 1) % count),
             Nav::Up => {
@@ -607,6 +729,16 @@ impl LookEditor {
 
     /// Elige la opción `i` del control `c`.
     pub fn choose(&mut self, c: Control, i: usize, cfg: &mut Config) -> Change {
+        let before = Edit::before(c, cfg);
+        let change = self.choose_value(c, i, cfg);
+        if change == Change::None || before == Edit::before(c, cfg) {
+            return Change::None;
+        }
+        self.record(before);
+        change
+    }
+
+    fn choose_value(&mut self, c: Control, i: usize, cfg: &mut Config) -> Change {
         self.focus_on(c);
         if i >= c.len() {
             return Change::None;
@@ -679,6 +811,7 @@ impl LookEditor {
     /// "Deshacer" de un control: vuelve a lo que trae el tema.
     pub fn reset_control(&mut self, c: Control, cfg: &mut Config) -> Change {
         self.focus_on(c);
+        let before = cfg.style;
         let o = &mut cfg.style;
         match c {
             Control::TabShape => o.tabs = None,
@@ -695,6 +828,10 @@ impl LookEditor {
             Control::Radius => o.radius = None,
             _ => return Change::None,
         }
+        if cfg.style == before {
+            return Change::None;
+        }
+        self.record(Edit::Style(before));
         Change::Style
     }
 
@@ -703,6 +840,7 @@ impl LookEditor {
         if cfg.style.is_empty() {
             return Change::None;
         }
+        self.record(Edit::Style(cfg.style));
         cfg.style = StyleOverrides::default();
         Change::Style
     }
@@ -2073,6 +2211,86 @@ mod tests {
         ed.focus = ci;
         assert_eq!(ed.nav(Nav::Left, &mut cfg), Change::TermOptions);
         assert_eq!(cfg.terminal.cursor_style, CursorStyle::Hollow);
+    }
+
+    #[test]
+    fn historial_restaura_tema_y_excepciones_sin_tocar_otros_ajustes() {
+        let mut cfg = Config::default();
+        let mut ed = LookEditor::new(0.36);
+        cfg.style.radius = Some(7);
+        let original = cfg.theme.clone();
+        let nuevo = Theme::names().iter().position(|&n| n != original).unwrap();
+        assert_eq!(ed.choose(Control::Theme, nuevo, &mut cfg), Change::Style);
+        assert!(cfg.style.is_empty());
+        cfg.check_updates = false;
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::Style);
+        assert_eq!(cfg.theme, original);
+        assert_eq!(cfg.style.radius, Some(7));
+        assert!(!cfg.check_updates);
+        assert_eq!(ed.nav(Nav::Redo, &mut cfg), Change::Style);
+        assert_eq!(cfg.theme, Theme::names()[nuevo]);
+        assert!(cfg.style.is_empty());
+        assert_eq!(ed.nav(Nav::Redo, &mut cfg), Change::None);
+        ed.nav(Nav::Undo, &mut cfg);
+        assert_eq!(ed.reset_control(Control::Radius, &mut cfg), Change::Style);
+        assert_eq!(ed.nav(Nav::Redo, &mut cfg), Change::None);
+        ed.nav(Nav::Undo, &mut cfg);
+        assert_eq!(cfg.style.radius, Some(7));
+        assert_eq!(ed.reset(&mut cfg), Change::Style);
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::Style);
+        assert_eq!(cfg.style.radius, Some(7));
+    }
+
+    #[test]
+    fn historial_agrupa_cada_arrastre_y_conserva_rehacer_si_no_cambia() {
+        let mut cfg = Config::default();
+        let mut ed = LookEditor::new(0.36);
+        let c = Control::Opacity;
+        cfg.window.opacity = 0.93;
+        ed.drawn = Some(Drawn {
+            sliders: vec![(c, 0.0, 100.0)],
+            ..Default::default()
+        });
+        ed.dragging = Some(Drag::Slider(c));
+        ed.slide(c, 75.0, &mut cfg);
+        ed.slide(c, 25.0, &mut cfg);
+        ed.slide(c, 0.0, &mut cfg);
+        assert_eq!(ed.finish_drag(&cfg), Some(Drag::Slider(c)));
+        assert_eq!(cfg.window.opacity, 0.8);
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::Redraw);
+        assert_eq!(cfg.window.opacity, 0.93);
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::None);
+        assert_eq!(ed.nav(Nav::Redo, &mut cfg), Change::Redraw);
+        assert_eq!(cfg.window.opacity, 0.8);
+        ed.choose(c, 2, &mut cfg);
+        ed.nav(Nav::Undo, &mut cfg);
+        ed.dragging = Some(Drag::Slider(c));
+        ed.slide(c, 100.0, &mut cfg);
+        ed.slide(c, 0.0, &mut cfg);
+        ed.finish_drag(&cfg);
+        assert_eq!(ed.choose(c, 0, &mut cfg), Change::None);
+        assert_eq!(ed.nav(Nav::Redo, &mut cfg), Change::Redraw);
+        assert_eq!(cfg.window.opacity, 0.9);
+    }
+
+    #[test]
+    fn historial_es_local_y_acotado_y_reaplica_el_tipo_de_cambio() {
+        let mut cfg = Config::default();
+        let mut ed = LookEditor::new(0.36);
+        ed.choose(Control::Position, 1, &mut cfg);
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::Layout);
+        assert_eq!(cfg.tabs.position, Position::Top);
+        ed.choose(Control::Cursor, 1, &mut cfg);
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::TermOptions);
+        for n in 0..HISTORY_LIMIT + 3 {
+            ed.choose(Control::Opacity, n % 2, &mut cfg);
+        }
+        assert_eq!(ed.undo.len(), HISTORY_LIMIT);
+        for _ in 0..HISTORY_LIMIT {
+            assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::Redraw);
+        }
+        assert_eq!(ed.nav(Nav::Undo, &mut cfg), Change::None);
+        assert_eq!(LookEditor::new(0.36).nav(Nav::Redo, &mut cfg), Change::None);
     }
 
     #[test]

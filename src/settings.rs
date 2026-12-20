@@ -4,6 +4,7 @@
 
 use crate::atlas::UiVariant;
 use crate::config::{Config, CursorStyle, NotifyWhen, Rgb, TabKey, Theme};
+use crate::style::Interface;
 use crate::ui::{cross, dim, surface};
 use crate::update::{CheckState, UpdateState};
 use crate::view::Painter;
@@ -220,6 +221,8 @@ pub enum Hit {
     Row(usize),
     Dec(usize),
     Inc(usize),
+    /// Opción concreta de la fila Interfaz, no un incremento.
+    Interface(usize, Interface),
     /// Tarjeta de un tema (índice en `Theme::names()`).
     Theme(usize),
     Panel,
@@ -295,6 +298,26 @@ struct Layout {
     scrollbar: Option<(f32, f32)>,
     /// (elemento, y, alto) de la lista de atajos visible.
     keys: Vec<(Item, f32, f32)>,
+}
+
+/// En ventanas estrechas el selector ocupa otra línea bajo la etiqueta.
+fn stack_interface(pane_w: f32, s: f32) -> bool {
+    pane_w < 406.0 * s
+}
+
+impl Layout {
+    /// La misma cápsula para el dibujo y los clics, incluso a escala fraccionaria.
+    fn interface_rect(&self, ry: f32, rh: f32, s: f32) -> [f32; 4] {
+        let pad = (20.0 * s).round();
+        let w = (198.0 * s).round().min(self.pane_w - 2.0 * pad);
+        let h = (32.0 * s).round();
+        let y = if stack_interface(self.pane_w, s) {
+            ry + rh - h - (7.0 * s).round()
+        } else {
+            ry + ((rh - h) / 2.0).round()
+        };
+        [self.pane_x + self.pane_w - pad - w, y, w, h]
+    }
 }
 
 impl Settings {
@@ -402,6 +425,16 @@ impl Settings {
             Nav::Activate => return self.adjust(self.selected, 0, cfg),
         }
         Change::None
+    }
+
+    /// Elegir la opción ya activa no guarda ni vuelve a cargar las fuentes.
+    pub fn pick_interface(&mut self, i: usize, v: Interface, cfg: &mut Config) -> Change {
+        self.selected = i;
+        if v == cfg.interface() {
+            return Change::None;
+        }
+        cfg.style.interface = (v != Interface::DEFAULT).then_some(v);
+        Change::Style
     }
 
     /// Elige un tema de la cuadrícula.
@@ -605,10 +638,8 @@ impl Settings {
             Field::Appearance if dir == 0 => Change::OpenLook,
             Field::Appearance => Change::None,
             Field::Interface => {
-                use crate::style::Interface;
                 let v = cycle_opt(Interface::ALL, cfg.interface(), d);
-                cfg.style.interface = (v != Interface::DEFAULT).then_some(v);
-                Change::Style
+                self.pick_interface(i, v, cfg)
             }
             Field::NotifyAgents => {
                 let order = [NotifyWhen::Unfocused, NotifyWhen::Always, NotifyWhen::Never];
@@ -710,6 +741,11 @@ impl Settings {
                 Item::Themes(_) => card_row_h,
                 Item::Heading(_) => heading_h,
                 Item::Note | Item::Key(..) => key_h,
+                Item::Row(i)
+                    if stack_interface(pane_w, s) && self.field(*i) == Field::Interface =>
+                {
+                    (72.0 * s).round()
+                }
                 Item::Row(_) => row_h,
             })
             .collect();
@@ -926,6 +962,18 @@ impl Settings {
                 let right = l.pane_x + l.pane_w - pad;
                 let left = right - l.control_w;
                 let f = self.field(i);
+                if f == Field::Interface {
+                    let [x, y, w, h] = l.interface_rect(ry, rh, s);
+                    if mx >= x && mx < x + w && my >= y && my < y + h {
+                        let v = if mx < x + w / 2.0 {
+                            Interface::Floating
+                        } else {
+                            Interface::Classic
+                        };
+                        return Hit::Interface(i, v);
+                    }
+                    return Hit::Panel;
+                }
                 if has_stepper(f) && mx >= left {
                     return if mx < left + l.control_w / 2.0 {
                         Hit::Dec(i)
@@ -937,6 +985,51 @@ impl Settings {
             }
         }
         Hit::Panel
+    }
+
+    fn draw_interface(
+        &self,
+        p: &mut Painter,
+        theme: &Theme,
+        cfg: &Config,
+        i: usize,
+        rect: [f32; 4],
+        s: f32,
+    ) {
+        let [x, y, w, h] = rect;
+        let inset = (3.0 * s).round();
+        let half = w / 2.0;
+        p.rounded(x, y, w, h, theme.foreground, 0.08, h / 2.0);
+        for (n, v) in [Interface::Floating, Interface::Classic]
+            .into_iter()
+            .enumerate()
+        {
+            let bx = x + n as f32 * half;
+            let selected = cfg.interface() == v;
+            let hovered = self.hover == Some(Hit::Interface(i, v));
+            if selected || hovered {
+                p.rounded(
+                    bx + inset,
+                    y + inset,
+                    half - 2.0 * inset,
+                    h - 2.0 * inset,
+                    theme.foreground,
+                    if selected { 1.0 } else { 0.09 },
+                    h / 2.0 - inset,
+                );
+            }
+            // Invertir texto y fondo conserva el contraste incluso en temas sin acento fuerte.
+            let color = if selected {
+                theme.background
+            } else {
+                theme.foreground
+            };
+            let max_w = half - 4.0 * inset;
+            let tw = p.ui_measure_v(v.label(), UiVariant::Small).min(max_w);
+            let tx = (bx + (half - tw) / 2.0).round();
+            let ty = (y + (h - p.ui_line_h(UiVariant::Small)) / 2.0).round();
+            p.ui_text_v(tx, ty, v.label(), color, max_w, UiVariant::Small);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1086,8 +1179,7 @@ impl Settings {
         // --- Filas
         for &(i, ry, rh) in &l.rows {
             let f = self.field(i);
-            let hovered =
-                matches!(self.hover, Some(Hit::Row(j) | Hit::Dec(j) | Hit::Inc(j)) if j == i);
+            let hovered = matches!(self.hover, Some(Hit::Row(j) | Hit::Dec(j) | Hit::Inc(j) | Hit::Interface(j, _)) if j == i);
             let (bx, bw) = (l.pane_x + pad / 2.0, l.pane_w - pad);
             if i == self.selected || hovered {
                 let a = if i == self.selected { 0.12 } else { 0.06 };
@@ -1102,6 +1194,12 @@ impl Settings {
                 );
             }
             let lx = l.pane_x + pad;
+            let stacked = f == Field::Interface && stack_interface(l.pane_w, s);
+            let label_w = if f == Field::Interface && !stacked {
+                l.interface_rect(ry, rh, s)[0] - lx - 8.0 * s
+            } else {
+                l.pane_w * 0.5
+            };
             // Nota bajo el nombre (estado de la búsqueda de actualizaciones o aviso de reinicio).
             let note = match f {
                 Field::CheckNow => update_button(upd).3,
@@ -1111,6 +1209,7 @@ impl Settings {
                 }
                 Field::SshIntegration => "Bloques, prompt y agentes en el servidor".into(),
                 Field::Appearance => "Pestañas, prompt, bloques, botones…".into(),
+                Field::Interface if stacked => String::new(),
                 Field::Interface => "Paneles, menús y barra".into(),
                 Field::TabsPosition => "Arriba, abajo o a un lado".into(),
                 Field::TabsWidth if cfg.tabs.position.vertical() => {
@@ -1122,12 +1221,13 @@ impl Settings {
                 _ => String::new(),
             };
             if note.is_empty() {
-                p.ui_text_in(lx, ry, rh, label_of(f), theme.foreground, l.pane_w * 0.5);
+                let label_h = if stacked { (32.0 * s).round() } else { rh };
+                p.ui_text_in(lx, ry, label_h, label_of(f), theme.foreground, label_w);
             } else {
                 let lh = p.ui_metrics().height;
                 let nh = p.ui_line_h(UiVariant::Small);
                 let ty = (ry + (rh - lh - nh) / 2.0).round();
-                p.ui_text(lx, ty, label_of(f), theme.foreground, l.pane_w * 0.5);
+                p.ui_text(lx, ty, label_of(f), theme.foreground, label_w);
                 let nc = match (f, upd.check, upd.state) {
                     (
                         Field::CheckNow,
@@ -1139,14 +1239,16 @@ impl Settings {
                     (Field::CheckNow, CheckState::UpToDate, None) => theme.palette[2],
                     _ => dimc,
                 };
-                p.ui_text_v(lx, ty + lh, &note, nc, l.pane_w * 0.5, UiVariant::Small);
+                p.ui_text_v(lx, ty + lh, &note, nc, label_w, UiVariant::Small);
             }
 
             let right = l.pane_x + l.pane_w - pad;
             let mid = ry + rh / 2.0;
             if let Some(on) = Self::toggle_value(f, cfg) {
                 toggle(p, theme, right, mid, on, s);
-            } else if f == Field::Version {
+            } else if f == Field::Interface {
+                self.draw_interface(p, theme, cfg, i, l.interface_rect(ry, rh, s), s);
+            } else if matches!(f, Field::Version | Field::Interface) {
                 let t = self.value_text(f, cfg);
                 let tw = p.ui_measure(&t);
                 p.ui_text_in(right - tw, ry, rh, &t, dimc, tw + 2.0);
@@ -1391,8 +1493,7 @@ fn category_icon(p: &mut Painter, name: &str, cx: f32, cy: f32, s: f32, c: Rgb) 
 fn has_stepper(f: Field) -> bool {
     matches!(
         f,
-        Field::Interface
-            | Field::FontFamily
+        Field::FontFamily
             | Field::FontSize
             | Field::LineHeight
             | Field::CursorStyle
@@ -1686,6 +1787,45 @@ mod tests {
         set.adjust(idx(Field::Interface), 1, &mut cfg);
         assert_eq!(cfg.style.interface, None);
         assert_eq!(cfg.interface(), Interface::Floating);
+    }
+
+    #[test]
+    fn seleccion_directa_de_interfaz() {
+        let mut set = Settings::with_fonts(vec![]);
+        let mut cfg = Config::default();
+        let i = idx(Field::Interface);
+        for (ancho, escala) in [(730.0, 1.0), (400.0, 1.25), (345.0, 2.0)] {
+            let (w, h) = (ancho * escala, 700.0 * escala);
+            let l = set.layout(w, h, 0.0, escala);
+            let &(_, ry, rh) = l.rows.iter().find(|r| r.0 == i).unwrap();
+            let [x, y, cw, ch] = l.interface_rect(ry, rh, escala);
+            assert!(x >= l.pane_x && x + cw <= l.pane_x + l.pane_w);
+            assert!(y >= ry && y + ch <= ry + rh);
+            let mut hit = |mx| set.hit(mx, y + ch / 2.0, w, h, 0.0, escala);
+            assert_eq!(hit(x - 1.0), Hit::Panel);
+            assert_eq!(hit(x + cw), Hit::Panel);
+            for (p, v) in [(0.25, Interface::Floating), (0.75, Interface::Classic)] {
+                assert_eq!(hit(x + cw * p), Hit::Interface(i, v));
+            }
+        }
+        // Si el archivo fijaba expresamente el valor por defecto, no perderlo al pulsar otra vez.
+        cfg.style.interface = Some(Interface::Floating);
+        assert_eq!(
+            set.pick_interface(i, Interface::Floating, &mut cfg),
+            Change::None
+        );
+        assert_eq!(cfg.style.interface, Some(Interface::Floating));
+        assert_eq!(
+            set.pick_interface(i, Interface::Classic, &mut cfg),
+            Change::Style
+        );
+        assert_eq!(
+            set.pick_interface(i, Interface::Classic, &mut cfg),
+            Change::None
+        );
+        assert_eq!(cfg.style.interface, Some(Interface::Classic));
+        assert_eq!(set.nav(Nav::Left, &mut cfg), Change::Style);
+        assert_eq!(cfg.style.interface, None);
     }
 
     #[test]

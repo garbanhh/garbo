@@ -9,8 +9,8 @@ use crate::renderer::Instance;
 use crate::style::{Blocks, Prompt};
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
@@ -1525,6 +1525,23 @@ impl TermView {
     pub fn shows(&self, row: i32) -> bool {
         row >= self.rows.first as i32 && row < self.lines as i32
     }
+
+    /// Mismo orden que el iterador de Alacritty, pero se traduce la línea del historial y
+    /// se consulta la rejilla circular solo una vez por fila. No se recortan los espacios:
+    /// pueden llevar fondo, cursor, selección, subrayado o coincidencias de búsqueda.
+    fn visible_rows<'a, T>(
+        &self,
+        term: &'a Term<T>,
+    ) -> impl Iterator<Item = (i32, Line, &'a [Cell])> {
+        let grid = term.grid();
+        let offset = grid.display_offset() as i32;
+        let cols = Column(grid.columns());
+        (self.rows.first..self.lines.min(grid.screen_lines())).map(move |row| {
+            let row = row as i32;
+            let line = Line(row - offset);
+            (row, line, &grid[line][..cols])
+        })
+    }
 }
 
 /// Posición vertical de las filas del terminal. Sin huecos van seguidas (fila · alto). Con los de
@@ -1602,8 +1619,8 @@ impl Rows {
                     r += 1;
                 }
                 let out = cmd_end + 1;
-                let used = out as i32 <= cursor || !term.grid()[line(out)].is_clear();
-                if out < next && used {
+                // Si la orden ocupa la última fila, su salida aún cae fuera de la rejilla.
+                if out < next && (out as i32 <= cursor || !term.grid()[line(out)].is_clear()) {
                     add(&mut ys, out, gaps.output);
                 }
             }
@@ -1747,14 +1764,6 @@ pub fn draw_terminal<T: EventListener>(
     let found = theme.palette[3].lerp(theme.background, 0.6);
     let mut hl_next = 0;
 
-    // Fusión de fondos contiguos del mismo color en una sola instancia.
-    let mut run: Option<(i32, f32, f32, Rgb)> = None;
-    let flush = |p: &mut Painter, run: &mut Option<(i32, f32, f32, Rgb)>| {
-        if let Some((row, x0, x1, c)) = run.take() {
-            p.rect(x0, v.row_y(row, chh), x1 - x0, chh, c, 1.0);
-        }
-    };
-
     // Atajo para la mayoría de celdas: un espacio sobre el fondo por defecto no dibuja nada.
     // Con selección o búsqueda activas se recorre todo por el camino normal.
     let default_bg = AnsiColor::Named(NamedColor::Background);
@@ -1762,202 +1771,201 @@ pub fn draw_terminal<T: EventListener>(
         && hl.is_none()
         && resolve(default_bg, theme, colors) == theme.background;
     let visible = Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
-    // Ruta atenuada: (línea, columna del último separador) del prompt que se está dibujando.
-    let mut last_slash: Option<(i32, Option<usize>)> = None;
-
-    for indexed in content.display_iter {
-        let point = indexed.point;
-        let row = point.line.0 + offset;
-        if !v.shows(row) {
-            continue;
-        }
-        let cell = indexed.cell;
-        let flags = cell.flags;
-        if skip_blank
-            && (cell.c == ' ' || cell.c == '\t')
-            && cell.bg == default_bg
-            && !flags.intersects(visible)
-            && !(block_cursor && point == cursor.point)
-        {
-            continue;
-        }
-        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        let wide = flags.contains(Flags::WIDE_CHAR);
-        let x = v.x + point.column.0 as f32 * cw;
+    for (row, line, cells) in v.visible_rows(term) {
         let y = v.row_y(row, chh);
-        let w = if wide { 2.0 * cw } else { cw };
-
-        let mut fg = resolve(cell.fg, theme, colors);
-        let mut bg = resolve(cell.bg, theme, colors);
-        if flags.contains(Flags::DIM) {
-            fg = fg.lerp(bg, 0.35);
-        }
-        if flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        let selected = selection.is_some_and(|s| s.contains(point));
-        let is_cursor = block_cursor && point == cursor.point;
-        if selected {
-            bg = theme.selection;
-        }
-        let mut found_here = false;
-        if let Some(hl) = hl {
-            // Las celdas llegan en orden: se avanza por las coincidencias (también ordenadas).
-            while hl.all.get(hl_next).is_some_and(|m| *m.end() < point) {
-                hl_next += 1;
+        let cursor_col =
+            (block_cursor && cursor.point.line == line).then_some(cursor.point.column.0);
+        // Ruta atenuada: columna del último separador de esta fila.
+        let mut last_slash = None;
+        // Fusión de fondos contiguos del mismo color en una sola instancia de la fila.
+        let mut run: Option<(f32, f32, Rgb)> = None;
+        let flush = |p: &mut Painter, run: &mut Option<(f32, f32, Rgb)>| {
+            if let Some((x0, x1, c)) = run.take() {
+                p.rect(x0, y, x1 - x0, chh, c, 1.0);
             }
-            if hl.current.as_ref().is_some_and(|m| m.contains(&point)) {
-                bg = theme.palette[3];
-                fg = theme.background;
-                found_here = true;
-            } else if hl.all.get(hl_next).is_some_and(|m| m.contains(&point)) {
-                bg = found;
-                found_here = true;
-            }
-        }
-        if is_cursor {
-            bg = theme.cursor;
-            fg = theme.background;
-        }
-
-        // Fondo
-        if bg != theme.background || selected || is_cursor || found_here {
-            match &mut run {
-                Some((r, _, x1, c)) if *r == row && (*x1 - x).abs() < 0.5 && *c == bg => {
-                    *x1 = x + w
-                }
-                _ => {
-                    flush(p, &mut run);
-                    run = Some((row, x, x + w, bg));
-                }
-            }
-        }
-
-        if flags.contains(Flags::HIDDEN) {
-            continue;
-        }
-
-        let c = cell.c;
-        // Prompt de Garbo: la ruta en negrita en el prompt actual y en gris en los ya ejecutados;
-        // lo escrito, en negrita.
-        let mut bold = flags.contains(Flags::BOLD);
-        if let Some((kind, id)) =
-            bs.and_then(|bs| blocks::cell_link(cell).filter(|(_, id)| bs.styled(*id)))
-        {
-            match kind {
-                b'p' if theme.style.blocks == Blocks::Chips
-                    && (current_prompt != Some(id) || theme.style.prompt == Prompt::Plain) =>
-                {
-                    continue
-                }
-                b'p' if current_prompt == Some(id) => {
-                    bold = true;
-                    fg = match theme.style.prompt {
-                        Prompt::Solid => theme.background,
-                        Prompt::Brackets => theme.accent,
-                        // Las carpetas de la ruta en gris; la última, en color.
-                        Prompt::Dimmed => {
-                            let line = point.line.0;
-                            if last_slash.is_none_or(|(l, _)| l != line) {
-                                let row = &term.grid()[point.line];
-                                // En Windows, `\` (la ruta de PowerShell).
-                                let at = (0..term.columns()).rev().find(|&c| {
-                                    crate::platform::is_separator(row[Column(c)].c)
-                                        && blocks::cell_link(&row[Column(c)]) == Some((b'p', id))
-                                });
-                                last_slash = Some((line, at));
-                            }
-                            let parent = last_slash
-                                .and_then(|(_, at)| at)
-                                .is_some_and(|at| point.column.0 <= at);
-                            if parent {
-                                bold = false;
-                                theme.foreground.lerp(theme.background, 0.45)
-                            } else {
-                                theme.accent
-                            }
-                        }
-                        _ => theme.foreground,
-                    };
-                }
-                b'p' => fg = theme.foreground.lerp(theme.background, 0.5),
-                b'c' => bold = true,
-                _ => {}
-            }
-        }
-        if c != ' ' && c != '\t' && !draw_special(p, c, x, y, cw, chh, fg) {
-            let style = match (bold, flags.contains(Flags::ITALIC)) {
-                (true, true) => Style::BoldItalic,
-                (true, false) => Style::Bold,
-                (false, true) => Style::Italic,
-                _ => Style::Regular,
-            };
-            let extra = cell.zerowidth().unwrap_or(&[]);
-            // Presentación emoji: carácter ancho no-CJK, o seguido del selector VS16.
-            let emoji = (wide && !is_cjk(c)) || extra.contains(&'\u{FE0F}');
-            p.glyph(c, style, wide, emoji, x, y, fg, 1.0);
-            for &z in extra {
-                if !matches!(z, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}') {
-                    p.glyph(z, style, wide, emoji, x, y, fg, 1.0);
-                }
-            }
-        }
-
-        // Decoraciones
-        let s = m.stroke;
-        if flags.intersects(Flags::ALL_UNDERLINES) {
-            let uc = cell
-                .underline_color()
-                .map(|c| resolve(c, theme, colors))
-                .unwrap_or(fg);
-            let uy = y + m.underline_pos;
-            if flags.contains(Flags::DOUBLE_UNDERLINE) {
-                p.fg.push(Instance::rect(x, uy - s, w, s, uc.to_f32(1.0)));
-                p.fg.push(Instance::rect(x, uy + s, w, s, uc.to_f32(1.0)));
-            } else if flags
-                .intersects(Flags::UNDERCURL | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE)
+        };
+        for (col, cell) in cells.iter().enumerate() {
+            let is_cursor = cursor_col == Some(col);
+            let flags = cell.flags;
+            if skip_blank
+                && (cell.c == ' ' || cell.c == '\t')
+                && cell.bg == default_bg
+                && !flags.intersects(visible)
+                && !is_cursor
             {
-                let step = (cw / 4.0).max(2.0);
-                let mut sx = x;
-                let mut up = true;
-                while sx < x + w {
-                    let dy = if flags.contains(Flags::UNDERCURL) && up {
-                        -s
-                    } else {
-                        0.0
-                    };
-                    let seg = if flags.contains(Flags::DASHED_UNDERLINE) {
-                        step * 1.5
-                    } else {
-                        step / 2.0
-                    };
-                    p.fg.push(Instance::rect(
-                        sx,
-                        uy + dy,
-                        seg.min(x + w - sx),
-                        s,
-                        uc.to_f32(1.0),
-                    ));
-                    sx += step;
-                    up = !up;
+                continue;
+            }
+            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            let point = Point::new(line, Column(col));
+            let x = v.x + col as f32 * cw;
+            let w = if wide { 2.0 * cw } else { cw };
+
+            let mut fg = resolve(cell.fg, theme, colors);
+            let mut bg = resolve(cell.bg, theme, colors);
+            if flags.contains(Flags::DIM) {
+                fg = fg.lerp(bg, 0.35);
+            }
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let selected = selection.is_some_and(|s| s.contains(point));
+            if selected {
+                bg = theme.selection;
+            }
+            let mut found_here = false;
+            if let Some(hl) = hl {
+                // Las celdas llegan en orden: se avanza por las coincidencias (también ordenadas).
+                while hl.all.get(hl_next).is_some_and(|m| *m.end() < point) {
+                    hl_next += 1;
                 }
-            } else {
-                p.fg.push(Instance::rect(x, uy, w, s, uc.to_f32(1.0)));
+                if hl.current.as_ref().is_some_and(|m| m.contains(&point)) {
+                    bg = theme.palette[3];
+                    fg = theme.background;
+                    found_here = true;
+                } else if hl.all.get(hl_next).is_some_and(|m| m.contains(&point)) {
+                    bg = found;
+                    found_here = true;
+                }
+            }
+            if is_cursor {
+                bg = theme.cursor;
+                fg = theme.background;
+            }
+
+            // Fondo
+            if bg != theme.background || selected || is_cursor || found_here {
+                match &mut run {
+                    Some((_, x1, c)) if (*x1 - x).abs() < 0.5 && *c == bg => *x1 = x + w,
+                    _ => {
+                        flush(p, &mut run);
+                        run = Some((x, x + w, bg));
+                    }
+                }
+            }
+
+            if flags.contains(Flags::HIDDEN) {
+                continue;
+            }
+
+            let c = cell.c;
+            // Prompt de Garbo: la ruta en negrita en el prompt actual y en gris en los ya ejecutados;
+            // lo escrito, en negrita.
+            let mut bold = flags.contains(Flags::BOLD);
+            if let Some((kind, id)) = bs
+                .filter(|_| cell.extra.is_some())
+                .and_then(|bs| blocks::cell_link(cell).filter(|(_, id)| bs.styled(*id)))
+            {
+                match kind {
+                    b'p' if theme.style.blocks == Blocks::Chips
+                        && (current_prompt != Some(id) || theme.style.prompt == Prompt::Plain) =>
+                    {
+                        continue
+                    }
+                    b'p' if current_prompt == Some(id) => {
+                        bold = true;
+                        fg = match theme.style.prompt {
+                            Prompt::Solid => theme.background,
+                            Prompt::Brackets => theme.accent,
+                            // Las carpetas de la ruta en gris; la última, en color.
+                            Prompt::Dimmed => {
+                                let at = last_slash.get_or_insert_with(|| {
+                                    // En Windows, \ (la ruta de PowerShell).
+                                    cells.iter().rposition(|cell| {
+                                        crate::platform::is_separator(cell.c)
+                                            && blocks::cell_link(cell) == Some((b'p', id))
+                                    })
+                                });
+                                let parent = at.is_some_and(|at| col <= at);
+                                if parent {
+                                    bold = false;
+                                    theme.foreground.lerp(theme.background, 0.45)
+                                } else {
+                                    theme.accent
+                                }
+                            }
+                            _ => theme.foreground,
+                        };
+                    }
+                    b'p' => fg = theme.foreground.lerp(theme.background, 0.5),
+                    b'c' => bold = true,
+                    _ => {}
+                }
+            }
+            if c != ' ' && c != '\t' && !draw_special(p, c, x, y, cw, chh, fg) {
+                let style = match (bold, flags.contains(Flags::ITALIC)) {
+                    (true, true) => Style::BoldItalic,
+                    (true, false) => Style::Bold,
+                    (false, true) => Style::Italic,
+                    _ => Style::Regular,
+                };
+                let extra = cell.zerowidth().unwrap_or(&[]);
+                // Presentación emoji: carácter ancho no-CJK, o seguido del selector VS16.
+                let emoji = (wide && !is_cjk(c)) || extra.contains(&'\u{FE0F}');
+                p.glyph(c, style, wide, emoji, x, y, fg, 1.0);
+                for &z in extra {
+                    if !matches!(z, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}') {
+                        p.glyph(z, style, wide, emoji, x, y, fg, 1.0);
+                    }
+                }
+            }
+
+            // Decoraciones
+            let s = m.stroke;
+            if flags.intersects(Flags::ALL_UNDERLINES) {
+                let uc = cell
+                    .underline_color()
+                    .map(|c| resolve(c, theme, colors))
+                    .unwrap_or(fg);
+                let uy = y + m.underline_pos;
+                if flags.contains(Flags::DOUBLE_UNDERLINE) {
+                    p.fg.push(Instance::rect(x, uy - s, w, s, uc.to_f32(1.0)));
+                    p.fg.push(Instance::rect(x, uy + s, w, s, uc.to_f32(1.0)));
+                } else if flags.intersects(
+                    Flags::UNDERCURL | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE,
+                ) {
+                    let step = (cw / 4.0).max(2.0);
+                    let mut sx = x;
+                    let mut up = true;
+                    while sx < x + w {
+                        let dy = if flags.contains(Flags::UNDERCURL) && up {
+                            -s
+                        } else {
+                            0.0
+                        };
+                        let seg = if flags.contains(Flags::DASHED_UNDERLINE) {
+                            step * 1.5
+                        } else {
+                            step / 2.0
+                        };
+                        p.fg.push(Instance::rect(
+                            sx,
+                            uy + dy,
+                            seg.min(x + w - sx),
+                            s,
+                            uc.to_f32(1.0),
+                        ));
+                        sx += step;
+                        up = !up;
+                    }
+                } else {
+                    p.fg.push(Instance::rect(x, uy, w, s, uc.to_f32(1.0)));
+                }
+            }
+            if flags.contains(Flags::STRIKEOUT) {
+                p.fg.push(Instance::rect(
+                    x,
+                    y + (m.baseline * 0.62).round(),
+                    w,
+                    s,
+                    fg.to_f32(1.0),
+                ));
             }
         }
-        if flags.contains(Flags::STRIKEOUT) {
-            p.fg.push(Instance::rect(
-                x,
-                y + (m.baseline * 0.62).round(),
-                w,
-                s,
-                fg.to_f32(1.0),
-            ));
-        }
+        flush(p, &mut run);
     }
-    flush(p, &mut run);
 
     // Cursor (los modos no-bloque o sin foco se dibujan encima)
     if show_cursor && !block_cursor {
@@ -2757,6 +2765,120 @@ mod tests {
         // El prompt actual (sin ejecutar) no lleva hueco antes de la salida.
         let cur = all.last().unwrap().line.0;
         assert_eq!(r.y(cur + 2, ch) - r.y(cur + 1, ch), ch);
+    }
+
+    #[test]
+    fn no_mira_fuera_del_panel_si_el_comando_ocupa_la_ultima_fila() {
+        use crate::style::Gaps;
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::test::TermSize;
+
+        let mut term = Term::new(Default::default(), &TermSize::new(40, 2), VoidListener);
+        let blocks = std::sync::Mutex::new(BlockState::new(0));
+        blocks.lock().unwrap().no_history = true;
+        crate::pty_loop::feed_bytes(
+            &mut term,
+            &blocks,
+            b"\x1b]133;A;garbo\x07~/p\r\n\x1b]133;B\x07ls\x1b]133;C\x07",
+            &VoidListener,
+        );
+        let bs = blocks.lock().unwrap();
+        let id = blocks::line_anchor(&term, Line(0)).unwrap();
+        assert!(bs.styled(id) && bs.info(id).unwrap().started.is_some());
+        assert!(blocks::line_has(&term, Line(1), b'c', id));
+        let gaps = Gaps {
+            output: 4.0,
+            ..Gaps::default()
+        };
+        assert_eq!(
+            Rows::layout(&term, &bs, 2, 20.0, gaps, 40.0),
+            Rows::default()
+        );
+    }
+
+    /// La rejilla es circular: comprobar los puntos y las propias celdas, no solo el texto.
+    #[test]
+    fn mismas_celdas_visibles_con_historial_huecos_y_reajuste() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::grid::Scroll;
+        use alacritty_terminal::index::Side;
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        use alacritty_terminal::term::test::TermSize;
+
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TermSize::new(12, 5),
+            VoidListener,
+        );
+        let blocks = std::sync::Mutex::new(BlockState::new(0));
+        blocks.lock().unwrap().no_history = true;
+        let text = concat!(
+            "\x1b]133;A;garbo\x07~/p\r\n\x1b]133;B\x07ls\r\n\x1b]133;C\x07",
+            "界 e\u{301}\x1b[4;42m    \x1b[0m\r\n\x1b]133;D;0\x07",
+        )
+        .repeat(7);
+        crate::pty_loop::feed_bytes(&mut term, &blocks, text.as_bytes(), &VoidListener);
+        assert!(term.history_size() > 0);
+        let (mut saw_cursor, mut saw_prompt, mut saw_selected) = (false, false, false);
+        for (cols, lines) in [(12, 5), (7, 4), (25, 9)] {
+            term.resize(TermSize::new(cols, lines));
+            for scroll in [Scroll::Top, Scroll::Delta(-2), Scroll::Bottom] {
+                term.scroll_display(scroll);
+                let offset = term.grid().display_offset() as i32;
+                let mut sel = Selection::new(
+                    SelectionType::Simple,
+                    Point::new(Line(-offset), Column(1)),
+                    Side::Left,
+                );
+                sel.update(Point::new(Line(1 - offset), Column(3)), Side::Right);
+                term.selection = Some(sel);
+                for (first, limit) in [
+                    (0, lines),
+                    (1, lines - 1),
+                    (0, lines + 2),
+                    (lines, lines),
+                    (0, 0),
+                ] {
+                    let v = TermView {
+                        x: 0.0,
+                        y: 0.0,
+                        lines: limit,
+                        focused: true,
+                        cursor_on: true,
+                        rows: Rows {
+                            first,
+                            ..Rows::default()
+                        },
+                        room: f32::INFINITY,
+                    };
+                    let content = term.renderable_content();
+                    let selection = content.selection.unwrap();
+                    let cursor = content.cursor.point;
+                    let mut expected = content
+                        .display_iter
+                        .filter(|i| v.shows(i.point.line.0 + offset));
+                    for (row, line, cells) in v.visible_rows(&term) {
+                        assert_eq!(row, line.0 + offset);
+                        let cursor_col = (cursor.line == line).then_some(cursor.column.0);
+                        for (col, cell) in cells.iter().enumerate() {
+                            let old = expected.next().unwrap();
+                            let point = Point::new(line, Column(col));
+                            let link = cell.extra.as_ref().and_then(|_| blocks::cell_link(cell));
+                            assert_eq!(old.point, point);
+                            assert!(std::ptr::eq(cell, old.cell));
+                            assert_eq!(selection.contains(old.point), selection.contains(point));
+                            assert_eq!(old.point == cursor, cursor_col == Some(col));
+                            assert_eq!(blocks::cell_link(old.cell), link);
+                            saw_cursor |= cursor_col == Some(col);
+                            saw_prompt |= matches!(link, Some((b'p', _)));
+                            saw_selected |= selection.contains(point);
+                        }
+                    }
+                    assert!(expected.next().is_none());
+                }
+            }
+        }
+        assert!(saw_cursor && saw_prompt && saw_selected);
     }
 
     /// Banco de medida del coste de construir un fotograma: prompts, rejilla y bloques (CPU, sin
